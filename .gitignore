@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Admin runtime state & encrypted papers
+admin_python/data/
+docs/demo_run_data/
+*.enc
+
+# Java / Maven
+student_java/target/
+student_java/dependency-reduced-pom.xml
+*.class
+*.jar
+*.war
+*.ear
+
+# IDE / OS
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db

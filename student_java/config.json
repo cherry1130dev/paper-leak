@@ -1,0 +1,9 @@
+{
+  "default_admin_ip": "192.168.137.1",
+  "server_port": 5050,
+  "ALLOW_INTERNAL_CAMERA": true,
+  "max_wrong_attempts": 3,
+  "clock_skew_seconds": 30,
+  "precheck_interval_ms": 2000,
+  "internet_probe_timeout_ms": 2000
+}

@@ -1,0 +1,256 @@
+package com.examsec;
+
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.rendering.PDFRenderer;
+
+import javax.swing.BorderFactory;
+import javax.swing.ImageIcon;
+import javax.swing.JButton;
+import javax.swing.JFrame;
+import javax.swing.JLabel;
+import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JScrollPane;
+import javax.swing.SwingConstants;
+import javax.swing.SwingUtilities;
+import javax.swing.Timer;
+import javax.swing.WindowConstants;
+import java.awt.BorderLayout;
+import java.awt.Color;
+import java.awt.FlowLayout;
+import java.awt.Font;
+import java.awt.KeyEventDispatcher;
+import java.awt.KeyboardFocusManager;
+import java.awt.Toolkit;
+import java.awt.datatransfer.StringSelection;
+import java.awt.event.KeyEvent;
+import java.awt.image.BufferedImage;
+import java.io.IOException;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+
+/**
+ * Strict kiosk PDF viewer rendering decrypted PDF bytes strictly in memory with a live diagonal watermark.
+ */
+public class PdfViewerFrame extends JFrame {
+    private static final DateTimeFormatter WATERMARK_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    private final String studentId;
+    private final String studentName;
+    private final String examId;
+    private final Runnable onSessionFinished;
+
+    private PDDocument document;
+    private PDFRenderer renderer;
+    private int currentPage = 0;
+    private int totalPages = 0;
+    private float currentDpi = 130f;
+
+    private BufferedImage rawCurrentPage;
+    private final JLabel pageImageLabel = new JLabel("", SwingConstants.CENTER);
+    private final JLabel pageInfoLabel = new JLabel("Page 1 / 1");
+    private final JLabel timerLabel = new JLabel("REMAINING: --:--:--");
+    private final Timer watermarkRefreshTimer;
+    private KeyEventDispatcher kioskDispatcher;
+    private volatile boolean closed = false;
+
+    public PdfViewerFrame(
+            byte[] decryptedPdfBytes,
+            String studentId,
+            String studentName,
+            String examId,
+            Runnable onSessionFinished
+    ) throws IOException {
+        this.studentId = studentId;
+        this.studentName = studentName;
+        this.examId = examId;
+        this.onSessionFinished = onSessionFinished;
+
+        try {
+            this.document = Loader.loadPDF(decryptedPdfBytes);
+        } finally {
+            // Immediately wipe the decrypted PDF byte array from memory once parsed into PDDocument
+            CryptoService.wipe(decryptedPdfBytes);
+        }
+
+        this.renderer = new PDFRenderer(this.document);
+        this.totalPages = this.document.getNumberOfPages();
+
+        setTitle("Secure Exam Paper Viewer");
+        setUndecorated(true);
+        setAlwaysOnTop(true);
+        setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
+        setExtendedState(JFrame.MAXIMIZED_BOTH);
+        setBounds(getGraphicsConfiguration().getBounds());
+
+        buildUi();
+        installKioskGuards();
+        renderCurrentPage();
+
+        // Refresh watermark live timestamp every second without re-rasterizing PDFBox page
+        watermarkRefreshTimer = new Timer(1000, e -> refreshWatermarkOnly());
+        watermarkRefreshTimer.start();
+    }
+
+    private void buildUi() {
+        setLayout(new BorderLayout());
+
+        JPanel topBar = new JPanel(new BorderLayout());
+        topBar.setBackground(new Color(20, 35, 58));
+        topBar.setBorder(BorderFactory.createEmptyBorder(8, 14, 8, 14));
+
+        JLabel leftInfo = new JLabel("Exam: " + examId + "   |   Student: " + studentId + " (" + studentName + ")");
+        leftInfo.setForeground(Color.WHITE);
+        leftInfo.setFont(new Font("SansSerif", Font.BOLD, 14));
+        topBar.add(leftInfo, BorderLayout.WEST);
+
+        timerLabel.setForeground(new Color(140, 255, 160));
+        timerLabel.setFont(new Font("Monospaced", Font.BOLD, 20));
+        timerLabel.setHorizontalAlignment(SwingConstants.CENTER);
+        topBar.add(timerLabel, BorderLayout.CENTER);
+
+        JPanel controls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        controls.setOpaque(false);
+
+        JButton btnPrev = new JButton("< Prev");
+        JButton btnNext = new JButton("Next >");
+        JButton btnZoomOut = new JButton("Zoom -");
+        JButton btnZoomIn = new JButton("Zoom +");
+        JButton btnFinish = new JButton("Submit & Logout");
+
+        pageInfoLabel.setForeground(Color.WHITE);
+        pageInfoLabel.setFont(new Font("SansSerif", Font.BOLD, 13));
+
+        btnPrev.addActionListener(e -> {
+            if (currentPage > 0) {
+                currentPage--;
+                renderCurrentPage();
+            }
+        });
+        btnNext.addActionListener(e -> {
+            if (currentPage < totalPages - 1) {
+                currentPage++;
+                renderCurrentPage();
+            }
+        });
+        btnZoomOut.addActionListener(e -> {
+            currentDpi = Math.max(75f, currentDpi - 20f);
+            renderCurrentPage();
+        });
+        btnZoomIn.addActionListener(e -> {
+            currentDpi = Math.min(240f, currentDpi + 20f);
+            renderCurrentPage();
+        });
+        btnFinish.setBackground(new Color(180, 40, 40));
+        btnFinish.setForeground(Color.WHITE);
+        btnFinish.addActionListener(e -> {
+            int ans = JOptionPane.showConfirmDialog(
+                    this,
+                    "End exam and wipe decrypted paper from memory?",
+                    "Finish & Logout",
+                    JOptionPane.YES_NO_OPTION
+            );
+            if (ans == JOptionPane.YES_OPTION) {
+                closeAndWipe();
+                onSessionFinished.run();
+            }
+        });
+
+        controls.add(btnPrev);
+        controls.add(pageInfoLabel);
+        controls.add(btnNext);
+        controls.add(btnZoomOut);
+        controls.add(btnZoomIn);
+        controls.add(btnFinish);
+        topBar.add(controls, BorderLayout.EAST);
+
+        add(topBar, BorderLayout.NORTH);
+
+        pageImageLabel.setBackground(new Color(45, 48, 54));
+        pageImageLabel.setOpaque(true);
+        JScrollPane scroll = new JScrollPane(pageImageLabel);
+        scroll.getVerticalScrollBar().setUnitIncrement(24);
+        scroll.setTransferHandler(null); // Clipboard/DnD disabled
+        add(scroll, BorderLayout.CENTER);
+    }
+
+    private void installKioskGuards() {
+        clearClipboard();
+        kioskDispatcher = e -> {
+            if (!isActive()) return false;
+            if (e.getID() == KeyEvent.KEY_PRESSED) {
+                clearClipboard();
+                int code = e.getKeyCode();
+                if ((e.isAltDown() && (code == KeyEvent.VK_F4 || code == KeyEvent.VK_TAB))
+                        || code == KeyEvent.VK_PRINTSCREEN
+                        || (e.isControlDown() && (code == KeyEvent.VK_P || code == KeyEvent.VK_C
+                        || code == KeyEvent.VK_X || code == KeyEvent.VK_V || code == KeyEvent.VK_S))) {
+                    e.consume();
+                    return true;
+                }
+            }
+            return false;
+        };
+        KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(kioskDispatcher);
+    }
+
+    private void clearClipboard() {
+        try {
+            Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(""), null);
+        } catch (Exception ignored) {
+        }
+    }
+
+    public void updateRemainingSeconds(long secondsLeft) {
+        SwingUtilities.invokeLater(() -> {
+            timerLabel.setText("REMAINING: " + TimerService.formatHms(secondsLeft));
+            if (secondsLeft <= 300) {
+                timerLabel.setForeground(new Color(255, 110, 110));
+            }
+        });
+    }
+
+    private void renderCurrentPage() {
+        if (closed || renderer == null) return;
+        try {
+            rawCurrentPage = renderer.renderImageWithDPI(currentPage, currentDpi);
+            pageInfoLabel.setText("Page " + (currentPage + 1) + " / " + Math.max(1, totalPages));
+            refreshWatermarkOnly();
+        } catch (IOException e) {
+            JOptionPane.showMessageDialog(this, "PDF render error: " + e.getMessage());
+        }
+    }
+
+    private void refreshWatermarkOnly() {
+        if (closed || rawCurrentPage == null) return;
+        String ts = LocalDateTime.now().format(WATERMARK_FMT);
+        BufferedImage watermarked = WatermarkRenderer.applyWatermark(rawCurrentPage, studentId, studentName, examId, ts);
+        pageImageLabel.setIcon(new ImageIcon(watermarked));
+    }
+
+    public void closeAndWipe() {
+        if (closed) return;
+        closed = true;
+        watermarkRefreshTimer.stop();
+        if (kioskDispatcher != null) {
+            KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(kioskDispatcher);
+            kioskDispatcher = null;
+        }
+        clearClipboard();
+        if (rawCurrentPage != null) {
+            rawCurrentPage.flush();
+            rawCurrentPage = null;
+        }
+        pageImageLabel.setIcon(null);
+        renderer = null;
+        if (document != null) {
+            try {
+                document.close();
+            } catch (IOException ignored) {
+            }
+            document = null;
+        }
+        dispose();
+    }
+}

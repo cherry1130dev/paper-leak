@@ -1,0 +1,16 @@
+{
+  "server_host": "0.0.0.0",
+  "server_port": 5050,
+  "pow_difficulty": 3,
+  "max_wrong_attempts": 3,
+  "clock_skew_seconds": 30,
+  "chunk_size_bytes": 65536,
+  "kdf_iterations": 100000,
+  "admin_pbkdf2_iterations": 200000,
+  "ALLOW_INTERNAL_CAMERA": true,
+  "precheck_interval_ms": 2000,
+  "chain_file": "data/chain.json",
+  "profiles_file": "data/profiles.json",
+  "admin_auth_file": "data/admin_auth.json",
+  "packages_dir": "data/packages"
+}
