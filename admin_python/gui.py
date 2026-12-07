@@ -1,22 +1,20 @@
-"""Tkinter desktop GUI for the Exam Controller (Admin) application."""
+"""Enhanced Tkinter desktop GUI for the Exam Controller (Admin) application."""
 
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import socket
 import subprocess
 import tempfile
 import threading
-import time
 import tkinter as tk
 from datetime import datetime, timedelta
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
-from blockchain import Blockchain, ChainTamperError
+from blockchain import Blockchain
 from contract_engine import ContractEngine
 from crypto_utils import (
     encode_grouped_base32,
@@ -27,6 +25,12 @@ from profiles import (
     AdminAuthStore,
     ExamSession,
     ProfileStore,
+    STATUS_LOCKED_OUT,
+    STATUS_OFFLINE,
+    STATUS_PAPER_RECEIVED,
+    STATUS_PRECHECK_PASSED,
+    STATUS_TAMPERED,
+    STATUS_UNLOCKED,
     StudentProfile,
 )
 from server import AdminTCPServer, now_ms
@@ -84,37 +88,37 @@ class ProfileDialog(tk.Toplevel):
         self.result: StudentProfile | None = None
         self.is_edit = existing is not None
 
-        frame = ttk.Frame(self, padding=16)
+        frame = ttk.Frame(self, padding=18)
         frame.grid(row=0, column=0, sticky="nsew")
 
-        ttk.Label(frame, text="Student ID:").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Label(frame, text="Student ID:").grid(row=0, column=0, sticky="w", pady=5)
         self.var_id = tk.StringVar(value=existing.student_id if existing else "")
         self.entry_id = ttk.Entry(frame, textvariable=self.var_id, width=28)
-        self.entry_id.grid(row=0, column=1, pady=4, padx=(8, 0))
+        self.entry_id.grid(row=0, column=1, pady=5, padx=(10, 0))
         if self.is_edit:
             self.entry_id.configure(state="disabled")
 
-        ttk.Label(frame, text="Full Name:").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Label(frame, text="Full Name:").grid(row=1, column=0, sticky="w", pady=5)
         self.var_name = tk.StringVar(value=existing.name if existing else "")
-        ttk.Entry(frame, textvariable=self.var_name, width=28).grid(row=1, column=1, pady=4, padx=(8, 0))
+        ttk.Entry(frame, textvariable=self.var_name, width=28).grid(row=1, column=1, pady=5, padx=(10, 0))
 
-        ttk.Label(frame, text="Center ID:").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Label(frame, text="Center ID:").grid(row=2, column=0, sticky="w", pady=5)
         self.var_center = tk.StringVar(value=existing.center_id if existing else "CTR-01")
-        ttk.Entry(frame, textvariable=self.var_center, width=28).grid(row=2, column=1, pady=4, padx=(8, 0))
+        ttk.Entry(frame, textvariable=self.var_center, width=28).grid(row=2, column=1, pady=5, padx=(10, 0))
 
-        ttk.Label(frame, text="6-Digit PIN:").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Label(frame, text="6-Digit PIN:").grid(row=3, column=0, sticky="w", pady=5)
         self.var_pin = tk.StringVar(value=existing.enrollment_pin if existing else "")
-        ttk.Entry(frame, textvariable=self.var_pin, width=28).grid(row=3, column=1, pady=4, padx=(8, 0))
+        ttk.Entry(frame, textvariable=self.var_pin, width=28).grid(row=3, column=1, pady=5, padx=(10, 0))
 
         self.var_allowed = tk.BooleanVar(value=existing.allowed if existing else True)
         ttk.Checkbutton(frame, text="Allowed to take exams", variable=self.var_allowed).grid(
-            row=4, column=1, sticky="w", pady=6
+            row=4, column=1, sticky="w", pady=8
         )
 
         btns = ttk.Frame(frame)
-        btns.grid(row=5, column=0, columnspan=2, pady=(10, 0), sticky="e")
+        btns.grid(row=5, column=0, columnspan=2, pady=(12, 0), sticky="e")
         ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(btns, text="Save", command=self._on_save).pack(side="right")
+        ttk.Button(btns, text="Save", style="Accent.TButton", command=self._on_save).pack(side="right")
 
         self.bind("<Return>", lambda _e: self._on_save())
         self.bind("<Escape>", lambda _e: self.destroy())
@@ -139,7 +143,7 @@ class ProfileDialog(tk.Toplevel):
 
 
 class AdminAppGUI:
-    """Main Tkinter desktop controller for the Exam Paper Leakage Prevention system."""
+    """Modern Tkinter desktop controller for the Exam Paper Leakage Prevention system."""
 
     def __init__(
         self,
@@ -180,8 +184,9 @@ class AdminAppGUI:
         self._chain_valid_map: dict[int, bool] = {}
 
         self.root.title("Exam Controller Admin — Blockchain Paper Security")
-        self.root.geometry("1240x800")
-        self.root.minsize(1050, 700)
+        self.root.geometry("1280x840")
+        self.root.minsize(1100, 720)
+        self.root.configure(bg="#f1f5f9")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._configure_styles()
@@ -189,14 +194,33 @@ class AdminAppGUI:
 
     def _configure_styles(self) -> None:
         style = ttk.Style(self.root)
-        available = style.theme_names()
-        if "clam" in available:
+        if "clam" in style.theme_names():
             style.theme_use("clam")
-        style.configure("BigTimer.TLabel", font=("Segoe UI", 22, "bold"), foreground="#0f4c81")
-        style.configure("Header.TLabel", font=("Segoe UI", 14, "bold"))
-        style.configure("StatusOK.TLabel", font=("Segoe UI", 10, "bold"), foreground="#137333")
-        style.configure("StatusWarn.TLabel", font=("Segoe UI", 10, "bold"), foreground="#b06000")
-        style.configure("StatusBad.TLabel", font=("Segoe UI", 10, "bold"), foreground="#c5221f")
+
+        style.configure(".", font=("Segoe UI", 10), background="#f1f5f9")
+        style.configure("TFrame", background="#f1f5f9")
+        style.configure("Card.TFrame", background="#ffffff")
+        style.configure("TLabelframe", background="#ffffff", relief="solid", borderwidth=1)
+        style.configure("TLabelframe.Label", background="#ffffff", foreground="#0f2942", font=("Segoe UI", 10, "bold"))
+        style.configure("TLabel", background="#ffffff", foreground="#1e293b")
+        style.configure("PageBg.TLabel", background="#f1f5f9", foreground="#1e293b")
+        style.configure("BigTimer.TLabel", background="#ffffff", font=("Consolas", 24, "bold"), foreground="#0f4c81")
+        style.configure("Header.TLabel", background="#ffffff", font=("Segoe UI", 15, "bold"), foreground="#0f2942")
+        style.configure("StatusOK.TLabel", background="#dcfce7", foreground="#166534", font=("Segoe UI", 9, "bold"), padding=(8, 4))
+        style.configure("StatusWarn.TLabel", background="#fef3c7", foreground="#92400e", font=("Segoe UI", 9, "bold"), padding=(8, 4))
+        style.configure("StatusBad.TLabel", background="#fee2e2", foreground="#991b1b", font=("Segoe UI", 9, "bold"), padding=(8, 4))
+
+        style.configure("Accent.TButton", background="#0f4c81", foreground="#ffffff", font=("Segoe UI", 10, "bold"), padding=(10, 6))
+        style.map("Accent.TButton", background=[("active", "#155e9e")])
+        style.configure("Success.TButton", background="#15803d", foreground="#ffffff", font=("Segoe UI", 10, "bold"), padding=(10, 6))
+        style.map("Success.TButton", background=[("active", "#166534")])
+        style.configure("Danger.TButton", background="#b91c1c", foreground="#ffffff", font=("Segoe UI", 10, "bold"), padding=(10, 6))
+        style.map("Danger.TButton", background=[("active", "#991b1b")])
+
+        style.configure("Treeview", rowheight=26, font=("Segoe UI", 9), fieldbackground="#ffffff")
+        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"), background="#e2e8f0", foreground="#0f2942")
+        style.configure("TNotebook", background="#f1f5f9")
+        style.configure("TNotebook.Tab", font=("Segoe UI", 10, "bold"), padding=(14, 7))
 
     def _clear_root(self) -> None:
         for child in self.root.winfo_children():
@@ -204,47 +228,46 @@ class AdminAppGUI:
 
     def _build_login_view(self) -> None:
         self._clear_root()
-        outer = ttk.Frame(self.root, padding=40)
+        outer = tk.Frame(self.root, bg="#0f2942")
         outer.pack(expand=True, fill="both")
 
-        card = ttk.LabelFrame(outer, text="Admin Authentication", padding=24)
-        card.place(relx=0.5, rely=0.45, anchor="center")
+        card = ttk.Frame(outer, style="Card.TFrame", padding=32)
+        card.place(relx=0.5, rely=0.48, anchor="center")
 
         first_run = not self.auth_store.has_admin()
-        title_txt = "First-Run Admin Setup" if first_run else "Exam Controller Login"
-        ttk.Label(card, text=title_txt, style="Header.TLabel").grid(row=0, column=0, columnspan=2, pady=(0, 12))
-
-        if first_run:
-            ttk.Label(
-                card,
-                text="Create an administrator account (stored as salted PBKDF2-HMAC-SHA256).",
-                foreground="#444",
-            ).grid(row=1, column=0, columnspan=2, pady=(0, 12))
+        title_txt = "First-Run Admin Account Setup" if first_run else "Exam Controller Admin Login"
+        ttk.Label(card, text=title_txt, style="Header.TLabel").grid(row=0, column=0, columnspan=2, pady=(0, 6))
+        ttk.Label(
+            card,
+            text="Blockchain-Protected Question Paper Distribution System",
+            foreground="#64748b",
+        ).grid(row=1, column=0, columnspan=2, pady=(0, 16))
 
         ttk.Label(card, text="Username:").grid(row=2, column=0, sticky="w", pady=6)
         self.var_login_user = tk.StringVar(value="admin" if first_run else "")
         user_entry = ttk.Entry(card, textvariable=self.var_login_user, width=32)
-        user_entry.grid(row=2, column=1, pady=6, padx=(10, 0))
+        user_entry.grid(row=2, column=1, pady=6, padx=(12, 0))
 
         ttk.Label(card, text="Password:").grid(row=3, column=0, sticky="w", pady=6)
         self.var_login_pass = tk.StringVar()
         pass_entry = ttk.Entry(card, textvariable=self.var_login_pass, show="*", width=32)
-        pass_entry.grid(row=3, column=1, pady=6, padx=(10, 0))
+        pass_entry.grid(row=3, column=1, pady=6, padx=(12, 0))
 
         self.var_login_confirm = tk.StringVar()
         if first_run:
             ttk.Label(card, text="Confirm Password:").grid(row=4, column=0, sticky="w", pady=6)
             ttk.Entry(card, textvariable=self.var_login_confirm, show="*", width=32).grid(
-                row=4, column=1, pady=6, padx=(10, 0)
+                row=4, column=1, pady=6, padx=(12, 0)
             )
 
-        btn_label = "Create Admin & Enter" if first_run else "Login"
+        btn_label = "Create Admin & Open Dashboard" if first_run else "Login to Dashboard"
         submit_row = 5 if first_run else 4
         ttk.Button(
             card,
             text=btn_label,
+            style="Accent.TButton",
             command=lambda: self._handle_login_submit(first_run),
-        ).grid(row=submit_row, column=0, columnspan=2, pady=(14, 4), sticky="ew")
+        ).grid(row=submit_row, column=0, columnspan=2, pady=(16, 4), sticky="ew")
 
         pass_entry.bind("<Return>", lambda _e: self._handle_login_submit(first_run))
         user_entry.focus_set()
@@ -273,43 +296,52 @@ class AdminAppGUI:
     def _build_dashboard(self) -> None:
         self._clear_root()
 
-        # Top Status Bar
-        top_bar = ttk.Frame(self.root, padding=(12, 8))
+        # Top Navy Header Bar
+        top_bar = tk.Frame(self.root, bg="#0f2942", padx=16, pady=10)
         top_bar.pack(fill="x")
 
         ips = ", ".join(get_local_ipv4_addresses())
-        self.lbl_server_info = ttk.Label(
+        self.lbl_server_info = tk.Label(
             top_bar,
-            text=f"Admin: {self._logged_in_user}   |   Local IP(s): {ips}   |   TCP Port: {self.server.port}",
-            font=("Segoe UI", 10, "bold"),
+            text=f"Exam Controller ({self._logged_in_user})   |   Admin IP(s): {ips}   |   TCP Port: {self.server.port}",
+            bg="#0f2942",
+            fg="#ffffff",
+            font=("Segoe UI", 11, "bold"),
         )
         self.lbl_server_info.pack(side="left")
 
+        ttk.Button(top_bar, text="Copy IP", command=self._copy_admin_ip).pack(side="left", padx=12)
+
         self.btn_server_toggle = ttk.Button(top_bar, text="Start TCP Server", command=self._toggle_server)
-        self.btn_server_toggle.pack(side="right", padx=(6, 0))
+        self.btn_server_toggle.pack(side="right", padx=(8, 0))
 
         self.lbl_server_status = ttk.Label(top_bar, text="Server: STOPPED", style="StatusWarn.TLabel")
-        self.lbl_server_status.pack(side="right", padx=12)
+        self.lbl_server_status.pack(side="right", padx=8)
 
-        # Countdown Banner
-        banner = ttk.LabelFrame(self.root, text="Live Exam Clock & Countdown", padding=(12, 8))
-        banner.pack(fill="x", padx=12, pady=(0, 8))
+        # Countdown Hero Banner
+        banner = ttk.LabelFrame(self.root, text="Live Exam Clock & Countdown", padding=(14, 10))
+        banner.pack(fill="x", padx=14, pady=(10, 8))
 
         self.lbl_countdown = ttk.Label(banner, text="No exam scheduled yet", style="BigTimer.TLabel")
         self.lbl_countdown.pack(side="left")
 
-        self.lbl_exam_summary = ttk.Label(banner, text="Select paper, schedule exam, and start TCP server.")
+        self.lbl_exam_summary = ttk.Label(
+            banner,
+            text="Step 1: Select paper & schedule -> Step 2: Send Encrypted Key -> Step 3: Distribute Paper.",
+            foreground="#475569",
+            font=("Segoe UI", 10),
+        )
         self.lbl_exam_summary.pack(side="right")
 
         # Main Tabs
         notebook = ttk.Notebook(self.root)
-        notebook.pack(expand=True, fill="both", padx=12, pady=(0, 12))
+        notebook.pack(expand=True, fill="both", padx=14, pady=(0, 14))
 
-        self.tab_exam = ttk.Frame(notebook, padding=10)
-        self.tab_students = ttk.Frame(notebook, padding=10)
-        self.tab_chain = ttk.Frame(notebook, padding=10)
+        self.tab_exam = ttk.Frame(notebook, padding=12)
+        self.tab_students = ttk.Frame(notebook, padding=12)
+        self.tab_chain = ttk.Frame(notebook, padding=12)
 
-        notebook.add(self.tab_exam, text="1. Paper, Encryption & Distribution")
+        notebook.add(self.tab_exam, text="1. Paper, Key & Distribution")
         notebook.add(self.tab_students, text="2. Student Profiles & Live Status")
         notebook.add(self.tab_chain, text="3. Blockchain Audit Viewer")
 
@@ -317,7 +349,6 @@ class AdminAppGUI:
         self._build_students_tab()
         self._build_chain_tab()
 
-        # Start TCP server automatically on dashboard entry for smoother workflow
         self._start_server_safe()
         self._refresh_all_views()
         self._schedule_tick()
@@ -329,11 +360,11 @@ class AdminAppGUI:
         right = ttk.Frame(self.tab_exam)
         right.pack(side="right", fill="both", expand=True, padx=(8, 0))
 
-        # Step A: Paper upload & encryption
-        sec_paper = ttk.LabelFrame(left, text="Paper Upload & AES-256-GCM Encryption", padding=12)
+        # Step 1: Paper upload & schedule
+        sec_paper = ttk.LabelFrame(left, text="Step 1 — Paper Upload & AES-256-GCM Encryption", padding=12)
         sec_paper.pack(fill="x", pady=(0, 10))
 
-        row_file = ttk.Frame(sec_paper)
+        row_file = ttk.Frame(sec_paper, style="Card.TFrame")
         row_file.pack(fill="x", pady=4)
         self.var_paper_file = tk.StringVar(value="No file selected")
         ttk.Entry(row_file, textvariable=self.var_paper_file, state="readonly").pack(side="left", fill="x", expand=True)
@@ -341,8 +372,7 @@ class AdminAppGUI:
             side="right", padx=(8, 0)
         )
 
-        # Schedule fields
-        grid = ttk.Frame(sec_paper)
+        grid = ttk.Frame(sec_paper, style="Card.TFrame")
         grid.pack(fill="x", pady=8)
 
         ttk.Label(grid, text="Exam ID:").grid(row=0, column=0, sticky="w", pady=4)
@@ -357,7 +387,11 @@ class AdminAppGUI:
         ttk.Label(grid, text="Unlock Time (HH:MM:SS):").grid(row=2, column=0, sticky="w", pady=4)
         self.var_unlock_time = tk.StringVar(value=default_unlock.strftime("%H:%M:%S"))
         ttk.Entry(grid, textvariable=self.var_unlock_time, width=22).grid(row=2, column=1, sticky="w", padx=6)
-        ttk.Button(grid, text="+2 min from now", command=self._set_unlock_plus_2m).grid(row=2, column=2, padx=4)
+
+        preset_row = ttk.Frame(grid, style="Card.TFrame")
+        preset_row.grid(row=2, column=2, padx=4, sticky="w")
+        ttk.Button(preset_row, text="+10 sec", command=lambda: self._set_unlock_offset(10)).pack(side="left", padx=2)
+        ttk.Button(preset_row, text="+2 min", command=lambda: self._set_unlock_offset(120)).pack(side="left", padx=2)
 
         ttk.Label(grid, text="Duration (minutes):").grid(row=3, column=0, sticky="w", pady=4)
         self.var_duration = tk.StringVar(value="60")
@@ -366,11 +400,12 @@ class AdminAppGUI:
         ttk.Button(
             sec_paper,
             text="Encrypt Paper & Schedule Exam (Logs PAPER_ENCRYPTED)",
+            style="Accent.TButton",
             command=self._encrypt_and_schedule,
-        ).pack(fill="x", pady=(8, 4))
+        ).pack(fill="x", pady=(8, 2))
 
-        # Hashes & Key Display
-        sec_key = ttk.LabelFrame(left, text="Exam Key & Cryptographic Digests (Admin Only)", padding=12)
+        # Step 2: Key handling & Send Encrypted Key
+        sec_key = ttk.LabelFrame(left, text="Step 2 — Exam Key & Digests", padding=12)
         sec_key.pack(fill="x", pady=(0, 10))
 
         self.var_orig_hash = tk.StringVar(value="Original File SHA-256: -")
@@ -380,36 +415,45 @@ class AdminAppGUI:
             anchor="w", pady=(2, 8)
         )
 
-        ttk.Label(sec_key, text="Exam Key (Base32 — NEVER sent before unlock time):", font=("Segoe UI", 9, "bold")).pack(
+        ttk.Label(sec_key, text="Exam Key (Grouped Base32 — Masked by Default):", font=("Segoe UI", 9, "bold")).pack(
             anchor="w"
         )
-        key_row = ttk.Frame(sec_key)
-        key_row.pack(fill="x", pady=4)
+        key_row = ttk.Frame(sec_key, style="Card.TFrame")
+        key_row.pack(fill="x", pady=6)
         self.var_key_display = tk.StringVar(value="(not generated yet)")
         self.entry_key = ttk.Entry(key_row, textvariable=self.var_key_display, state="readonly", font=("Consolas", 10))
         self.entry_key.pack(side="left", fill="x", expand=True)
-        ttk.Button(key_row, text="Show/Hide", command=self._toggle_key_visibility).pack(side="left", padx=4)
+        self.btn_toggle_key = ttk.Button(key_row, text="Unhide", command=self._toggle_key_visibility)
+        self.btn_toggle_key.pack(side="left", padx=4)
         ttk.Button(key_row, text="Copy Key", command=self._copy_exam_key).pack(side="left")
 
-        # Right column: Authorized Nodes + Distribution + Revocation
-        sec_nodes = ttk.LabelFrame(right, text="Authorized Student Nodes & Distribution", padding=12)
+        ttk.Button(
+            sec_key,
+            text="Send Encrypted Key to Connected Students (Before / At Unlock)",
+            style="Success.TButton",
+            command=self._send_encrypted_key_async,
+        ).pack(fill="x", pady=(6, 0))
+
+        # Step 3: Authorized Nodes + Distribution + Revocation
+        sec_nodes = ttk.LabelFrame(right, text="Step 3 — Authorized Nodes, Paper Distribution & Revocation", padding=12)
         sec_nodes.pack(fill="both", expand=True)
 
-        ttk.Label(sec_nodes, text="Select Authorized Students (Ctrl+Click for multiple):").pack(anchor="w")
-        self.list_auth_students = tk.Listbox(sec_nodes, selectmode="extended", height=8, exportselection=False)
+        ttk.Label(sec_nodes, text="Authorized Students (Ctrl+Click to select):").pack(anchor="w")
+        self.list_auth_students = tk.Listbox(sec_nodes, selectmode="extended", height=7, exportselection=False, font=("Segoe UI", 9))
         self.list_auth_students.pack(fill="x", pady=6)
 
-        sel_btns = ttk.Frame(sec_nodes)
-        sel_btns.pack(fill="x", pady=(0, 8))
+        sel_btns = ttk.Frame(sec_nodes, style="Card.TFrame")
+        sel_btns.pack(fill="x", pady=(0, 6))
         ttk.Button(sel_btns, text="Select All Allowed", command=self._select_all_allowed_students).pack(side="left")
 
         ttk.Button(
             sec_nodes,
-            text="Distribute Encrypted Package to Connected Authorized Students",
+            text="Send Encrypted Paper Package to Connected Students",
+            style="Accent.TButton",
             command=self._distribute_package_async,
         ).pack(fill="x", pady=4)
 
-        ttk.Label(sec_nodes, text="Per-Student Delivery & Status:").pack(anchor="w", pady=(8, 2))
+        ttk.Label(sec_nodes, text="Per-Student Live Status & Delivery:").pack(anchor="w", pady=(8, 2))
         cols = ("student_id", "status", "delivery")
         self.tree_delivery = ttk.Treeview(sec_nodes, columns=cols, show="headings", height=8)
         self.tree_delivery.heading("student_id", text="Student ID")
@@ -418,24 +462,25 @@ class AdminAppGUI:
         self.tree_delivery.column("student_id", width=110)
         self.tree_delivery.column("status", width=130)
         self.tree_delivery.column("delivery", width=260)
+        self._apply_tree_tags(self.tree_delivery)
         self.tree_delivery.pack(fill="both", expand=True)
 
-        rev_row = ttk.Frame(sec_nodes)
+        rev_row = ttk.Frame(sec_nodes, style="Card.TFrame")
         rev_row.pack(fill="x", pady=(8, 0))
-        ttk.Button(rev_row, text="Revoke / Destroy Selected", command=self._destroy_selected_delivery).pack(
+        ttk.Button(rev_row, text="Revoke / Destroy Selected", style="Danger.TButton", command=self._destroy_selected_delivery).pack(
             side="left", expand=True, fill="x", padx=(0, 4)
         )
-        ttk.Button(rev_row, text="Revoke / Destroy ALL", command=self._destroy_all).pack(
+        ttk.Button(rev_row, text="Revoke / Destroy ALL", style="Danger.TButton", command=self._destroy_all).pack(
             side="right", expand=True, fill="x", padx=(4, 0)
         )
 
     def _build_students_tab(self) -> None:
         toolbar = ttk.Frame(self.tab_students)
         toolbar.pack(fill="x", pady=(0, 8))
-        ttk.Button(toolbar, text="Add Student", command=self._add_student).pack(side="left", padx=(0, 6))
+        ttk.Button(toolbar, text="+ Add Student", style="Accent.TButton", command=self._add_student).pack(side="left", padx=(0, 6))
         ttk.Button(toolbar, text="Edit Selected", command=self._edit_student).pack(side="left", padx=6)
         ttk.Button(toolbar, text="Delete Selected", command=self._delete_student).pack(side="left", padx=6)
-        ttk.Button(toolbar, text="Revoke / Destroy Selected", command=self._destroy_selected_student_tab).pack(
+        ttk.Button(toolbar, text="Revoke / Destroy Selected", style="Danger.TButton", command=self._destroy_selected_student_tab).pack(
             side="right"
         )
 
@@ -448,19 +493,20 @@ class AdminAppGUI:
             ("pin", "PIN", 75),
             ("allowed", "Allowed", 70),
             ("status", "Live Status", 130),
-            ("delivery", "Delivery", 180),
+            ("delivery", "Delivery", 190),
             ("wrong_attempts", "Wrong Keys", 85),
             ("ip", "Remote Addr", 130),
         ]
         for col, title, width in headers:
             self.tree_students.heading(col, text=title)
             self.tree_students.column(col, width=width)
+        self._apply_tree_tags(self.tree_students)
         self.tree_students.pack(fill="both", expand=True)
 
     def _build_chain_tab(self) -> None:
         bar = ttk.Frame(self.tab_chain)
         bar.pack(fill="x", pady=(0, 8))
-        ttk.Button(bar, text="Verify Chain", command=self._verify_chain_click).pack(side="left")
+        ttk.Button(bar, text="Verify Chain", style="Accent.TButton", command=self._verify_chain_click).pack(side="left")
         self.lbl_chain_health = ttk.Label(bar, text="Chain Status: Verified", style="StatusOK.TLabel")
         self.lbl_chain_health.pack(side="left", padx=12)
 
@@ -476,16 +522,44 @@ class AdminAppGUI:
         ]:
             self.tree_chain.heading(col, text=title)
             self.tree_chain.column(col, width=w)
+        self.tree_chain.tag_configure("valid", background="#f0fdf4")
+        self.tree_chain.tag_configure("invalid", background="#fef2f2", foreground="#991b1b")
         self.tree_chain.pack(fill="both", expand=True)
         self.tree_chain.bind("<<TreeviewSelect>>", self._on_block_selected)
 
-        ttk.Label(self.tab_chain, text="Selected Block Details:").pack(anchor="w", pady=(8, 2))
-        self.txt_block_detail = tk.Text(self.tab_chain, height=8, font=("Consolas", 9), state="disabled")
+        ttk.Label(self.tab_chain, text="Selected Block JSON Payload:", style="PageBg.TLabel").pack(anchor="w", pady=(8, 2))
+        self.txt_block_detail = tk.Text(
+            self.tab_chain, height=8, font=("Consolas", 9), state="disabled", bg="#0f172a", fg="#e2e8f0", padx=10, pady=8
+        )
         self.txt_block_detail.pack(fill="x")
 
+    def _apply_tree_tags(self, tree: ttk.Treeview) -> None:
+        tree.tag_configure("ok", background="#f0fdf4", foreground="#166534")
+        tree.tag_configure("active", background="#eff6ff", foreground="#1d4ed8")
+        tree.tag_configure("bad", background="#fef2f2", foreground="#991b1b")
+        tree.tag_configure("offline", background="#ffffff", foreground="#64748b")
+
+    def _tag_for_status(self, status: str) -> str:
+        if status == STATUS_UNLOCKED:
+            return "ok"
+        if status in {STATUS_PRECHECK_PASSED, STATUS_PAPER_RECEIVED}:
+            return "active"
+        if status in {STATUS_TAMPERED, STATUS_LOCKED_OUT}:
+            return "bad"
+        if status == STATUS_OFFLINE:
+            return "offline"
+        return ""
+
     # ---- Actions ----
-    def _set_unlock_plus_2m(self) -> None:
-        dt = datetime.now() + timedelta(minutes=2)
+    def _copy_admin_ip(self) -> None:
+        ips = get_local_ipv4_addresses()
+        self.root.clipboard_clear()
+        self.root.clipboard_append(ips[0])
+        self.root.update()
+        messagebox.showinfo("Copied", f"Copied Admin IP: {ips[0]}")
+
+    def _set_unlock_offset(self, seconds: int) -> None:
+        dt = datetime.now() + timedelta(seconds=seconds)
         self.var_unlock_date.set(dt.strftime("%Y-%m-%d"))
         self.var_unlock_time.set(dt.strftime("%H:%M:%S"))
 
@@ -500,7 +574,6 @@ class AdminAppGUI:
         self.var_paper_file.set(str(self._selected_paper_path))
 
     def _convert_doc_if_needed(self, source_path: Path) -> tuple[Path, bool]:
-        """Return (pdf_path, is_temp_converted_pdf)."""
         suffix = source_path.suffix.lower()
         if suffix == ".pdf":
             return source_path, False
@@ -575,7 +648,6 @@ class AdminAppGUI:
         pkg_path = packages_dir / f"{exam_id}.enc"
         pkg_path.write_bytes(enc["package"])
 
-        # Zeroize temporary plaintext buffer if bytearray/mutable; verify encrypted package exists
         if not pkg_path.exists() or pkg_path.stat().st_size != len(enc["package"]):
             messagebox.showerror("Encryption Error", "Failed to verify encrypted package on disk.")
             return
@@ -621,12 +693,10 @@ class AdminAppGUI:
         self.server.set_exam(exam)
         self._last_timeout_logged_exam_id = None
 
-        # Always clean temporary LibreOffice PDF if created
         if is_temp_pdf:
             secure_delete_file(pdf_path)
             shutil.rmtree(pdf_path.parent, ignore_errors=True)
 
-        # Confirmation dialog before securely deleting original plaintext paper
         confirm_delete = messagebox.askyesno(
             "Securely Delete Original Paper?",
             f"Encrypted package saved ({pkg_path.name}, {len(enc['package'])} bytes).\n\n"
@@ -646,12 +716,15 @@ class AdminAppGUI:
     def _update_key_display(self) -> None:
         if not self._current_exam_key_b32:
             self.var_key_display.set("(not generated yet)")
+            self.btn_toggle_key.configure(text="Unhide")
         elif self._key_revealed:
             self.var_key_display.set(self._current_exam_key_b32)
+            self.btn_toggle_key.configure(text="Hide")
         else:
             groups = self._current_exam_key_b32.split("-")
             masked = "-".join([groups[0]] + ["****"] * (len(groups) - 2) + [groups[-1]]) if len(groups) > 2 else "****"
             self.var_key_display.set(masked)
+            self.btn_toggle_key.configure(text="Unhide")
 
     def _toggle_key_visibility(self) -> None:
         if not self._current_exam_key_b32:
@@ -667,6 +740,19 @@ class AdminAppGUI:
         self.root.clipboard_append(self._current_exam_key_b32)
         self.root.update()
         messagebox.showinfo("Key Copied", "Grouped Base32 exam key copied to clipboard.")
+
+    def _send_encrypted_key_async(self) -> None:
+        exam = self.server.get_exam()
+        if exam is None:
+            messagebox.showerror("No Exam Scheduled", "Encrypt and schedule an exam first.")
+            return
+
+        def worker() -> None:
+            results = self.server.send_encrypted_key_to_students()
+            summary = "\n".join(f"{sid}: {res}" for sid, res in results.items()) or "No students targeted."
+            self.root.after(0, lambda: (self._refresh_all_views(), messagebox.showinfo("Encrypted Key Push", summary)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _select_all_allowed_students(self) -> None:
         self.list_auth_students.selection_clear(0, "end")
@@ -775,7 +861,7 @@ class AdminAppGUI:
             port = self.server.start()
             ips = ", ".join(get_local_ipv4_addresses())
             self.lbl_server_info.configure(
-                text=f"Admin: {self._logged_in_user}   |   Local IP(s): {ips}   |   TCP Port: {port}"
+                text=f"Exam Controller ({self._logged_in_user})   |   Admin IP(s): {ips}   |   TCP Port: {port}"
             )
             self.lbl_server_status.configure(text=f"Server: LISTENING (:{port})", style="StatusOK.TLabel")
             self.btn_server_toggle.configure(text="Stop TCP Server")
@@ -824,13 +910,13 @@ class AdminAppGUI:
             m, s = divmod(rem, 60)
             self.lbl_countdown.configure(
                 text=f"EXAM ACTIVE — REMAINING: {h:02d}:{m:02d}:{s:02d}",
-                foreground="#137333",
+                foreground="#15803d",
             )
             self.lbl_exam_summary.configure(
-                text=f"Exam: {exam.exam_id}  |  Unlock reached (Contract Engine releasing key on request)"
+                text=f"Exam: {exam.exam_id}  |  Unlock reached — Click 'Send Encrypted Key' or let students request"
             )
         else:
-            self.lbl_countdown.configure(text="EXAM ENDED (00:00:00)", foreground="#c5221f")
+            self.lbl_countdown.configure(text="EXAM ENDED (00:00:00)", foreground="#b91c1c")
             self.lbl_exam_summary.configure(text=f"Exam: {exam.exam_id}  |  Window closed")
             if self._last_timeout_logged_exam_id != exam.exam_id:
                 self._last_timeout_logged_exam_id = exam.exam_id
@@ -843,7 +929,6 @@ class AdminAppGUI:
     def _refresh_all_views(self) -> None:
         snapshot = self.profiles.snapshot()
 
-        # Refresh authorized student selector listbox preserving selection
         prev_selected = {self.list_auth_students.get(i).split(" | ")[0] for i in self.list_auth_students.curselection()}
         self.list_auth_students.delete(0, "end")
         for idx, (prof, _) in enumerate(snapshot):
@@ -852,16 +937,16 @@ class AdminAppGUI:
             if prof.student_id in prev_selected or (not prev_selected and prof.allowed):
                 self.list_auth_students.selection_set(idx)
 
-        # Refresh delivery tree
         for item in self.tree_delivery.get_children():
             self.tree_delivery.delete(item)
         for prof, live in snapshot:
-            self.tree_delivery.insert("", "end", values=(prof.student_id, live.status, live.delivery_status))
+            tag = self._tag_for_status(live.status)
+            self.tree_delivery.insert("", "end", values=(prof.student_id, live.status, live.delivery_status), tags=(tag,))
 
-        # Refresh student table
         for item in self.tree_students.get_children():
             self.tree_students.delete(item)
         for prof, live in snapshot:
+            tag = self._tag_for_status(live.status)
             self.tree_students.insert(
                 "",
                 "end",
@@ -876,6 +961,7 @@ class AdminAppGUI:
                     live.wrong_attempts,
                     live.remote_addr or "-",
                 ),
+                tags=(tag,),
             )
 
         self._refresh_chain_view()
@@ -891,7 +977,8 @@ class AdminAppGUI:
         for item in self.tree_chain.get_children():
             self.tree_chain.delete(item)
         for block in self.blockchain.get_blocks():
-            mark = "✓" if self._chain_valid_map.get(block.index, False) else "✗"
+            is_ok = self._chain_valid_map.get(block.index, False)
+            mark = "✓" if is_ok else "✗"
             self.tree_chain.insert(
                 "",
                 "end",
@@ -903,6 +990,7 @@ class AdminAppGUI:
                     block.previous_hash[:20] + "...",
                     mark,
                 ),
+                tags=("valid" if is_ok else "invalid",),
             )
 
     def _on_close(self) -> None:

@@ -55,7 +55,10 @@ public class PrecheckServiceTest {
             }
         };
         PrecheckService cleanSvc = new PrecheckService(cfg, cleanProbe);
-        assertTrue(cleanSvc.runSingleCheck().passed());
+        PrecheckService.CheckResult cleanRes = cleanSvc.runSingleCheck();
+        assertTrue(cleanRes.passed());
+        assertFalse(cleanRes.items().isEmpty());
+        assertTrue(cleanRes.items().stream().allMatch(PrecheckService.CheckItem::passed));
 
         PrecheckService.SystemProbe dirtyProbe = new PrecheckService.SystemProbe() {
             @Override public boolean isWindows() { return true; }
@@ -73,5 +76,43 @@ public class PrecheckServiceTest {
         PrecheckService.CheckResult res = dirtySvc.runSingleCheck();
         assertFalse(res.passed());
         assertTrue(res.issues().size() >= 3);
+    }
+
+    @Test
+    void testMissingWifiAndAdminServerReachabilityReportedExplicitly() {
+        AppConfig cfg = new AppConfig();
+        PrecheckService.SystemProbe noWifiProbe = new PrecheckService.SystemProbe() {
+            @Override public boolean isWindows() { return true; }
+            @Override public String runCommand(List<String> cmd, int t) { return ""; }
+            @Override public boolean canConnectTcp(String host, int port, int timeoutMs) {
+                return host.equals("192.168.137.1") && port == 5050;
+            }
+            @Override public boolean canResolveDns(String hostname) { return false; }
+            @Override public List<PrecheckService.AdapterInfo> listUpAdapters() { return List.of(); }
+        };
+        PrecheckService svc = new PrecheckService(cfg, noWifiProbe);
+        PrecheckService.CheckResult res = svc.runSingleCheck();
+        assertFalse(res.passed());
+        assertTrue(res.issues().stream().anyMatch(s -> s.contains("No active Wi-Fi")));
+
+        PrecheckService.CheckItem okAdmin = svc.checkAdminServer("192.168.137.1", 5050);
+        assertTrue(okAdmin.passed());
+
+        PrecheckService.CheckItem badAdmin = svc.checkAdminServer("192.168.137.99", 5050);
+        assertFalse(badAdmin.passed());
+        assertTrue(badAdmin.detail().contains("192.168.137.99:5050"));
+
+        String formatted = LoginFrame.formatCheckReport(res.items(), badAdmin);
+        assertTrue(formatted.contains("ISSUES FOUND"));
+        assertTrue(formatted.contains("[FAILED] Admin Hotspot Wi-Fi"));
+        assertTrue(formatted.contains("[FAILED] Admin Hotspot Server (192.168.137.99:5050)"));
+        assertTrue(formatted.contains("[OK]"));
+
+        // Verify offline Wi-Fi fallback via 'netsh wlan show interfaces'
+        String netshSample = "    Name                   : Wi-Fi\r\n"
+                + "    Description            : Intel Wireless\r\n"
+                + "    State                  : connected\r\n"
+                + "    SSID                   : ExamHotspotOffline\r\n";
+        assertEquals("ExamHotspotOffline", PrecheckService.parseConnectedWifiSsid(netshSample));
     }
 }

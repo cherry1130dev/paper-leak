@@ -76,10 +76,16 @@ python admin_python/main.py
 cd "c:\Users\chara\Desktop\paper leak\student_java"
 java -jar target/student-app-1.0.0.jar
 ```
-1. Enter `Student ID` and 6-digit `Enrollment PIN`, then click **Start Environment Pre-Check**.
-2. If any forbidden device or internet adapter is active, a full-screen **RED** warning locks the UI and lists what to unplug/disable. Once fixed, it switches to **ENVIRONMENT OK**.
-3. Enter the Admin Hotspot IP (default `192.168.137.1`) and port `5050`, then click **Connect & Verify Profile with Admin**.
-4. Back on the **Admin App**, click **Distribute Encrypted Package to Connected Authorized Students**.
+1. Before showing the login form, the kiosk automatically checks **all hardware, network, and server connections**:
+   - External webcam / camera (`ALLOW_INTERNAL_CAMERA`)
+   - External USB HID keyboard
+   - Internet probes (`8.8.8.8:53`, `1.1.1.1:443`, DNS `example.com`)
+   - Network adapters (detects Wi-Fi even without internet via active interfaces and `netsh wlan show interfaces`)
+   - Admin TCP Server reachability (`192.168.137.1:5050` by default)
+2. Every `[FAILED]` and `[OK]` check is displayed with exact device/adapter/IP details. If the Admin laptop is reachable, you can proceed to login even if advisory Wi-Fi/internet warnings exist; during the session, the app only force-stops on Admin laptop disconnect, Admin `DESTROY`, file tamper, 3 wrong keys, or exam timeout.
+3. Once connected to Admin, enter `Student ID` and 6-digit `Enrollment PIN`, then click **Login & Connect**.
+4. Back on the **Admin App**, you can click **Send Encrypted Key to Connected Students** (before/at unlock) and **Send Encrypted Paper Package to Connected Students**.
+5. Once the unlock countdown reaches `00:00:00` (and Admin releases the key), the Student Lobby shows the **Received Key** (masked with **Unhide/Hide** and **Copy Key** buttons). Click **Copy Key** → **Paste** into the verification box → **Decrypt & Open Paper**.
    - The encrypted `.enc` blob transfers in 64 KB chunks (key is NOT sent) and is stored exclusively in `%LOCALAPPDATA%\ExamSecStudent\private\` (`~/.local/share/ExamSecStudent/private/` on Linux) guarded by `TamperGuard`.
 5. Wait until the synchronized **Unlock Countdown** reaches `00:00:00`.
    - Any manual **Request Key** before unlock time is rejected by `ContractEngine` and logged as `EARLY_REQUEST_BLOCKED` on the blockchain.

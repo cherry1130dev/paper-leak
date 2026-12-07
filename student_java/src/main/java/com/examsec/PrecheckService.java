@@ -21,18 +21,29 @@ import java.util.Locale;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.IntSupplier;
+import java.util.function.Supplier;
 
 /**
  * Continuous pre-exam and in-exam environment security check:
  *  - No external camera/webcam (respects ALLOW_INTERNAL_CAMERA config flag)
  *  - No external USB HID keyboard (built-in laptop keyboard allowed)
  *  - No internet access (8.8.8.8:53, 1.1.1.1:443, DNS example.com must fail)
- *  - No active Ethernet / mobile-data / USB-tethering adapters other than admin Wi-Fi
+ *  - No active Ethernet / mobile-data / USB-tethering adapters; single active Wi-Fi required
+ *  - Optional Admin TCP server reachability check before login
  */
 public class PrecheckService {
 
-    public record CheckResult(boolean passed, List<String> issues) {}
+    public record CheckItem(String category, String checkName, boolean passed, String detail) {}
+
+    public record CheckResult(boolean passed, List<String> issues, List<CheckItem> items) {
+        public CheckResult(boolean passed, List<String> issues) {
+            this(passed, issues, List.of());
+        }
+    }
 
     public interface SystemProbe {
         boolean isWindows();
@@ -121,6 +132,15 @@ public class PrecheckService {
     }
 
     public void startLoop(Consumer<CheckResult> listener) {
+        startMonitorLoop(() -> "", () -> 0, () -> false, (res, _admin) -> listener.accept(res));
+    }
+
+    public void startMonitorLoop(
+            Supplier<String> adminHostSupplier,
+            IntSupplier adminPortSupplier,
+            BooleanSupplier checkAdminSupplier,
+            BiConsumer<CheckResult, CheckItem> listener
+    ) {
         stopLoop();
         executor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "PrecheckLoop");
@@ -130,9 +150,15 @@ public class PrecheckService {
         long interval = Math.max(500, config.precheckIntervalMs);
         executor.scheduleWithFixedDelay(() -> {
             try {
-                listener.accept(runSingleCheck());
+                CheckResult envRes = runSingleCheck();
+                CheckItem adminItem = null;
+                if (checkAdminSupplier.getAsBoolean()) {
+                    adminItem = checkAdminServer(adminHostSupplier.get(), adminPortSupplier.getAsInt());
+                }
+                listener.accept(envRes, adminItem);
             } catch (Exception e) {
-                listener.accept(new CheckResult(false, List.of("Pre-check error: " + e.getMessage())));
+                CheckItem errItem = new CheckItem("SYSTEM", "Precheck Runner", false, "Pre-check error: " + e.getMessage());
+                listener.accept(new CheckResult(false, List.of(errItem.detail()), List.of(errItem)), null);
             }
         }, 0, interval, TimeUnit.MILLISECONDS);
     }
@@ -146,13 +172,43 @@ public class PrecheckService {
 
     public CheckResult runSingleCheck() {
         List<String> issues = new ArrayList<>();
-        checkCameras(issues);
-        checkKeyboards(issues);
-        checkNetworkAndInternet(issues);
-        return new CheckResult(issues.isEmpty(), List.copyOf(issues));
+        List<CheckItem> items = new ArrayList<>();
+        checkCameras(issues, items);
+        checkKeyboards(issues, items);
+        checkNetworkAndInternet(issues, items);
+        return new CheckResult(issues.isEmpty(), List.copyOf(issues), List.copyOf(items));
     }
 
-    void checkCameras(List<String> issues) {
+    public CheckItem checkAdminServer(String host, int port) {
+        if (host == null || host.isBlank() || port <= 0 || port > 65535) {
+            return new CheckItem(
+                    "ADMIN_SERVER",
+                    "Admin Hotspot Server",
+                    false,
+                    "Invalid Admin IP or TCP port (" + host + ":" + port + ")."
+            );
+        }
+        int timeout = Math.max(500, config.internetProbeTimeoutMs);
+        boolean reachable = probe.canConnectTcp(host.trim(), port, timeout);
+        if (reachable) {
+            return new CheckItem(
+                    "ADMIN_SERVER",
+                    "Admin Hotspot Server (" + host.trim() + ":" + port + ")",
+                    true,
+                    "Admin TCP server is reachable."
+            );
+        }
+        return new CheckItem(
+                "ADMIN_SERVER",
+                "Admin Hotspot Server (" + host.trim() + ":" + port + ")",
+                false,
+                "Cannot reach Admin TCP server at " + host.trim() + ":" + port
+                        + ". Start Admin app, verify Wi-Fi hotspot IP, and allow port " + port + " in Admin firewall."
+        );
+    }
+
+    void checkCameras(List<String> issues, List<CheckItem> items) {
+        int before = issues.size();
         if (probe.isWindows()) {
             String psCmd = "Get-PnpDevice -Class Camera,Image -Status OK -ErrorAction SilentlyContinue | "
                     + "ForEach-Object { "
@@ -163,14 +219,22 @@ public class PrecheckService {
                 String out = probe.runCommand(List.of("powershell.exe", "-NoProfile", "-Command", psCmd), 4);
                 evaluateWindowsCamerasJson(out, config.allowInternalCamera, issues);
             } catch (Exception e) {
-                issues.add("Unable to verify camera devices on Windows: " + e.getMessage());
+                issues.add("[Camera] Unable to verify camera devices on Windows: " + e.getMessage());
             }
         } else {
             try {
                 String out = probe.runCommand(List.of("lsusb"), 4);
                 evaluateLinuxUsbCameras(out, config.allowInternalCamera, issues);
             } catch (Exception e) {
-                issues.add("Unable to run lsusb for camera check: " + e.getMessage());
+                issues.add("[Camera] Unable to run lsusb for camera check: " + e.getMessage());
+            }
+        }
+        if (issues.size() == before) {
+            items.add(new CheckItem("HARDWARE", "Camera / Webcam", true,
+                    config.allowInternalCamera ? "No external webcam detected (built-in allowed)." : "No camera active."));
+        } else {
+            for (int i = before; i < issues.size(); i++) {
+                items.add(new CheckItem("HARDWARE", "Camera / Webcam", false, issues.get(i)));
             }
         }
     }
@@ -183,12 +247,12 @@ public class PrecheckService {
         if (!allowInternalCamera) {
             for (JsonObject d : devices) {
                 String name = getStr(d, "FriendlyName", "Unknown Camera");
-                issues.add("Camera detected ('" + name + "'). Disable all cameras (ALLOW_INTERNAL_CAMERA=false).");
+                issues.add("[Camera] Camera detected ('" + name + "'). Disable all cameras (ALLOW_INTERNAL_CAMERA=false).");
             }
             return;
         }
         if (devices.size() > 1) {
-            issues.add("Multiple cameras connected (" + devices.size() + "). Unplug all external webcams.");
+            issues.add("[Camera] Multiple cameras connected (" + devices.size() + "). Unplug all external webcams.");
             return;
         }
         JsonObject cam = devices.get(0);
@@ -215,7 +279,7 @@ public class PrecheckService {
                 || inst.startsWith("ACPI\\");
 
         if (removable || (clearlyExternalBrand && !clearlyInternal)) {
-            issues.add("External USB webcam detected: '" + name + "'. Unplug it before continuing.");
+            issues.add("[Camera] External USB webcam detected: '" + name + "'. Unplug it before continuing.");
         }
     }
 
@@ -230,18 +294,19 @@ public class PrecheckService {
             }
         }
         if (!allowInternalCamera && !cams.isEmpty()) {
-            issues.add("Camera detected via lsusb: " + cams.get(0));
+            issues.add("[Camera] Camera detected via lsusb: " + cams.get(0));
         } else if (allowInternalCamera && cams.size() > 1) {
-            issues.add("Multiple USB cameras detected via lsusb. Unplug external webcam.");
+            issues.add("[Camera] Multiple USB cameras detected via lsusb. Unplug external webcam.");
         } else if (allowInternalCamera && cams.size() == 1) {
             String c = cams.get(0).toLowerCase(Locale.ROOT);
             if (c.contains("logitech") || c.contains("elgato") || c.contains("razer")) {
-                issues.add("External USB camera detected via lsusb: " + cams.get(0));
+                issues.add("[Camera] External USB camera detected via lsusb: " + cams.get(0));
             }
         }
     }
 
-    void checkKeyboards(List<String> issues) {
+    void checkKeyboards(List<String> issues, List<CheckItem> items) {
+        int before = issues.size();
         if (probe.isWindows()) {
             String psCmd = "Get-PnpDevice -Class Keyboard -Status OK -ErrorAction SilentlyContinue | "
                     + "ForEach-Object { "
@@ -252,14 +317,21 @@ public class PrecheckService {
                 String out = probe.runCommand(List.of("powershell.exe", "-NoProfile", "-Command", psCmd), 4);
                 evaluateWindowsKeyboardsJson(out, issues);
             } catch (Exception e) {
-                issues.add("Unable to verify keyboard devices on Windows: " + e.getMessage());
+                issues.add("[Keyboard] Unable to verify keyboard devices on Windows: " + e.getMessage());
             }
         } else {
             try {
                 String out = probe.runCommand(List.of("lsusb"), 4);
                 evaluateLinuxUsbKeyboards(out, issues);
             } catch (Exception e) {
-                issues.add("Unable to run lsusb for keyboard check: " + e.getMessage());
+                issues.add("[Keyboard] Unable to run lsusb for keyboard check: " + e.getMessage());
+            }
+        }
+        if (issues.size() == before) {
+            items.add(new CheckItem("HARDWARE", "External USB Keyboard", true, "Built-in keyboard only."));
+        } else {
+            for (int i = before; i < issues.size(); i++) {
+                items.add(new CheckItem("HARDWARE", "External USB Keyboard", false, issues.get(i)));
             }
         }
     }
@@ -280,7 +352,7 @@ public class PrecheckService {
             }
             boolean isUsbHid = inst.startsWith("USB\\") || inst.startsWith("HID\\VID_") || svc.equals("KBDHID");
             if (removable || isUsbHid) {
-                issues.add("External/USB keyboard detected: '" + name + "' (" + inst + "). Unplug external keyboards.");
+                issues.add("[Keyboard] External/USB keyboard detected: '" + name + "' (" + inst + "). Unplug external keyboards.");
             }
         }
     }
@@ -290,27 +362,42 @@ public class PrecheckService {
         for (String line : lsusbOut.split("\\R")) {
             String lower = line.toLowerCase(Locale.ROOT);
             if (lower.contains("keyboard")) {
-                issues.add("External USB keyboard detected via lsusb: " + line.trim());
+                issues.add("[Keyboard] External USB keyboard detected via lsusb: " + line.trim());
             }
         }
     }
 
-    void checkNetworkAndInternet(List<String> issues) {
+    void checkNetworkAndInternet(List<String> issues, List<CheckItem> items) {
         int timeout = Math.max(500, config.internetProbeTimeoutMs);
+
         if (probe.canConnectTcp("8.8.8.8", 53, timeout)) {
-            issues.add("Internet access detected (8.8.8.8:53 reachable). Disconnect internet completely.");
-        }
-        if (probe.canConnectTcp("1.1.1.1", 443, timeout)) {
-            issues.add("Internet access detected (1.1.1.1:443 reachable). Disconnect internet completely.");
-        }
-        if (probe.canResolveDns("example.com")) {
-            issues.add("External DNS resolution succeeded (example.com). Ensure hotspot has NO internet.");
+            String msg = "[Internet 8.8.8.8:53] Reachable — disconnect internet completely.";
+            issues.add(msg);
+            items.add(new CheckItem("INTERNET", "Internet TCP (8.8.8.8:53)", false, msg));
+        } else {
+            items.add(new CheckItem("INTERNET", "Internet TCP (8.8.8.8:53)", true, "Blocked / offline as required."));
         }
 
-        int wifiCount = 0;
+        if (probe.canConnectTcp("1.1.1.1", 443, timeout)) {
+            String msg = "[Internet 1.1.1.1:443] Reachable — disconnect internet completely.";
+            issues.add(msg);
+            items.add(new CheckItem("INTERNET", "Internet TCP (1.1.1.1:443)", false, msg));
+        } else {
+            items.add(new CheckItem("INTERNET", "Internet TCP (1.1.1.1:443)", true, "Blocked / offline as required."));
+        }
+
+        if (probe.canResolveDns("example.com")) {
+            String msg = "[Internet DNS example.com] Resolved — ensure hotspot has NO internet.";
+            issues.add(msg);
+            items.add(new CheckItem("INTERNET", "Internet DNS (example.com)", false, msg));
+        } else {
+            items.add(new CheckItem("INTERNET", "Internet DNS (example.com)", true, "Blocked / offline as required."));
+        }
+
+        List<String> wifiNames = new ArrayList<>();
+        int adapterIssuesBefore = issues.size();
         for (AdapterInfo ad : probe.listUpAdapters()) {
             String desc = (ad.name() + " " + ad.displayName()).toLowerCase(Locale.ROOT);
-            // Ignore common software virtual/loopback adapters
             if (desc.contains("loopback")
                     || desc.contains("vethernet")
                     || desc.contains("hyper-v")
@@ -326,17 +413,68 @@ public class PrecheckService {
             }
             if (desc.contains("ethernet") || desc.startsWith("eth") || desc.startsWith("enp")
                     || desc.contains("realtek pcie gbe") || desc.contains("intel(r) ethernet")) {
-                issues.add("Active Ethernet adapter detected ('" + ad.displayName() + "'). Unplug/disable Ethernet.");
+                String msg = "[Ethernet Adapter] Active Ethernet adapter '" + ad.displayName() + "' (" + ad.name() + "). Unplug/disable Ethernet.";
+                issues.add(msg);
+                items.add(new CheckItem("ADAPTER", "Ethernet Adapter (" + ad.name() + ")", false, msg));
             } else if (desc.contains("cellular") || desc.contains("wwan") || desc.contains("mobile broadband")
                     || desc.contains("rndis") || desc.contains("usb sharing") || desc.contains("tether")) {
-                issues.add("Active Cellular/USB-tethering adapter detected ('" + ad.displayName() + "'). Turn off mobile data/tethering.");
-            } else if (desc.contains("wi-fi") || desc.contains("wifi") || desc.contains("wireless") || desc.contains("wlan")) {
-                wifiCount++;
+                String msg = "[Cellular/Tethering] Active adapter '" + ad.displayName() + "' (" + ad.name() + "). Turn off mobile data/USB tethering.";
+                issues.add(msg);
+                items.add(new CheckItem("ADAPTER", "Cellular / USB Tethering", false, msg));
+            } else if (desc.contains("wi-fi") || desc.contains("wifi") || desc.contains("wireless")
+                    || desc.contains("wlan") || desc.contains("802.11") || desc.contains("ax20")
+                    || desc.contains("ax21") || desc.contains("8852")) {
+                wifiNames.add(ad.displayName().isBlank() ? ad.name() : ad.displayName());
             }
         }
-        if (wifiCount > 1) {
-            issues.add("Multiple active Wi-Fi adapters detected (" + wifiCount + "). Keep only the Admin hotspot Wi-Fi active.");
+
+        // On Windows, also check 'netsh wlan show interfaces' because offline hotspots ("No Internet")
+        // are always reported accurately there even if adapter display names vary.
+        if (wifiNames.isEmpty() && probe.isWindows()) {
+            try {
+                String wlanOut = probe.runCommand(List.of("netsh", "wlan", "show", "interfaces"), 3);
+                String ssid = parseConnectedWifiSsid(wlanOut);
+                if (ssid != null) {
+                    wifiNames.add("Wi-Fi SSID: " + ssid);
+                }
+            } catch (Exception ignored) {
+            }
         }
+
+        if (issues.size() == adapterIssuesBefore) {
+            items.add(new CheckItem("ADAPTER", "Forbidden Adapters (Ethernet / Cellular)", true, "None active."));
+        }
+
+        if (wifiNames.isEmpty()) {
+            String msg = "[Wi-Fi Connection] No active Wi-Fi connection detected. Connect Wi-Fi to the Admin hotspot.";
+            issues.add(msg);
+            items.add(new CheckItem("ADAPTER", "Admin Hotspot Wi-Fi", false, msg));
+        } else if (wifiNames.size() > 1) {
+            String msg = "[Wi-Fi Connection] Multiple active Wi-Fi adapters (" + String.join(", ", wifiNames) + "). Keep only Admin hotspot Wi-Fi active.";
+            issues.add(msg);
+            items.add(new CheckItem("ADAPTER", "Admin Hotspot Wi-Fi", false, msg));
+        } else {
+            items.add(new CheckItem("ADAPTER", "Admin Hotspot Wi-Fi", true, "Connected via '" + wifiNames.get(0) + "' (offline/local Wi-Fi supported)."));
+        }
+    }
+
+    static String parseConnectedWifiSsid(String netshOut) {
+        if (netshOut == null || netshOut.isBlank()) return null;
+        boolean connected = false;
+        String ssid = null;
+        for (String rawLine : netshOut.split("\\R")) {
+            String line = rawLine.trim();
+            String lower = line.toLowerCase(Locale.ROOT);
+            if (lower.startsWith("state") && lower.contains(":") && lower.substring(lower.indexOf(':') + 1).trim().equals("connected")) {
+                connected = true;
+            } else if (lower.startsWith("ssid") && !lower.startsWith("bssid") && line.contains(":")) {
+                ssid = line.substring(line.indexOf(':') + 1).trim();
+            }
+        }
+        if (connected) {
+            return (ssid != null && !ssid.isEmpty()) ? ssid : "Connected";
+        }
+        return null;
     }
 
     private static List<JsonObject> parseJsonObjectOrArray(String raw) {

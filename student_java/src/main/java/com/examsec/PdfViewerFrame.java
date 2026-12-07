@@ -40,6 +40,7 @@ public class PdfViewerFrame extends JFrame {
     private final String studentName;
     private final String examId;
     private final Runnable onSessionFinished;
+    private final Runnable onExitProcess;
 
     private PDDocument document;
     private PDFRenderer renderer;
@@ -62,15 +63,26 @@ public class PdfViewerFrame extends JFrame {
             String examId,
             Runnable onSessionFinished
     ) throws IOException {
+        this(decryptedPdfBytes, studentId, studentName, examId, onSessionFinished, null);
+    }
+
+    public PdfViewerFrame(
+            byte[] decryptedPdfBytes,
+            String studentId,
+            String studentName,
+            String examId,
+            Runnable onSessionFinished,
+            Runnable onExitProcess
+    ) throws IOException {
         this.studentId = studentId;
         this.studentName = studentName;
         this.examId = examId;
         this.onSessionFinished = onSessionFinished;
+        this.onExitProcess = onExitProcess;
 
         try {
             this.document = Loader.loadPDF(decryptedPdfBytes);
         } finally {
-            // Immediately wipe the decrypted PDF byte array from memory once parsed into PDDocument
             CryptoService.wipe(decryptedPdfBytes);
         }
 
@@ -88,7 +100,6 @@ public class PdfViewerFrame extends JFrame {
         installKioskGuards();
         renderCurrentPage();
 
-        // Refresh watermark live timestamp every second without re-rasterizing PDFBox page
         watermarkRefreshTimer = new Timer(1000, e -> refreshWatermarkOnly());
         watermarkRefreshTimer.start();
     }
@@ -96,16 +107,16 @@ public class PdfViewerFrame extends JFrame {
     private void buildUi() {
         setLayout(new BorderLayout());
 
-        JPanel topBar = new JPanel(new BorderLayout());
-        topBar.setBackground(new Color(20, 35, 58));
-        topBar.setBorder(BorderFactory.createEmptyBorder(8, 14, 8, 14));
+        JPanel topBar = new JPanel(new BorderLayout(12, 0));
+        topBar.setBackground(new Color(15, 41, 66));
+        topBar.setBorder(BorderFactory.createEmptyBorder(10, 16, 10, 16));
 
         JLabel leftInfo = new JLabel("Exam: " + examId + "   |   Student: " + studentId + " (" + studentName + ")");
         leftInfo.setForeground(Color.WHITE);
         leftInfo.setFont(new Font("SansSerif", Font.BOLD, 14));
         topBar.add(leftInfo, BorderLayout.WEST);
 
-        timerLabel.setForeground(new Color(140, 255, 160));
+        timerLabel.setForeground(new Color(134, 239, 172));
         timerLabel.setFont(new Font("Monospaced", Font.BOLD, 20));
         timerLabel.setHorizontalAlignment(SwingConstants.CENTER);
         topBar.add(timerLabel, BorderLayout.CENTER);
@@ -142,8 +153,9 @@ public class PdfViewerFrame extends JFrame {
             currentDpi = Math.min(240f, currentDpi + 20f);
             renderCurrentPage();
         });
-        btnFinish.setBackground(new Color(180, 40, 40));
+        btnFinish.setBackground(new Color(185, 28, 28));
         btnFinish.setForeground(Color.WHITE);
+        btnFinish.setFont(new Font("SansSerif", Font.BOLD, 12));
         btnFinish.addActionListener(e -> {
             int ans = JOptionPane.showConfirmDialog(
                     this,
@@ -167,11 +179,11 @@ public class PdfViewerFrame extends JFrame {
 
         add(topBar, BorderLayout.NORTH);
 
-        pageImageLabel.setBackground(new Color(45, 48, 54));
+        pageImageLabel.setBackground(new Color(30, 41, 59));
         pageImageLabel.setOpaque(true);
         JScrollPane scroll = new JScrollPane(pageImageLabel);
         scroll.getVerticalScrollBar().setUnitIncrement(24);
-        scroll.setTransferHandler(null); // Clipboard/DnD disabled
+        scroll.setTransferHandler(null);
         add(scroll, BorderLayout.CENTER);
     }
 
@@ -182,6 +194,19 @@ public class PdfViewerFrame extends JFrame {
             if (e.getID() == KeyEvent.KEY_PRESSED) {
                 clearClipboard();
                 int code = e.getKeyCode();
+                if ((e.isControlDown() && e.isShiftDown() && code == KeyEvent.VK_Q)
+                        || (e.isControlDown() && e.isAltDown() && code == KeyEvent.VK_DELETE)) {
+                    e.consume();
+                    SwingUtilities.invokeLater(() -> {
+                        closeAndWipe();
+                        if (onExitProcess != null) {
+                            onExitProcess.run();
+                        } else {
+                            onSessionFinished.run();
+                        }
+                    });
+                    return true;
+                }
                 if ((e.isAltDown() && (code == KeyEvent.VK_F4 || code == KeyEvent.VK_TAB))
                         || code == KeyEvent.VK_PRINTSCREEN
                         || (e.isControlDown() && (code == KeyEvent.VK_P || code == KeyEvent.VK_C
@@ -206,7 +231,7 @@ public class PdfViewerFrame extends JFrame {
         SwingUtilities.invokeLater(() -> {
             timerLabel.setText("REMAINING: " + TimerService.formatHms(secondsLeft));
             if (secondsLeft <= 300) {
-                timerLabel.setForeground(new Color(255, 110, 110));
+                timerLabel.setForeground(new Color(252, 165, 165));
             }
         });
     }

@@ -23,6 +23,7 @@ import java.awt.CardLayout;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Dimension;
+import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
@@ -33,16 +34,28 @@ import java.awt.Toolkit;
 import java.awt.datatransfer.StringSelection;
 import java.awt.event.KeyEvent;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Kiosk-mode student login, environment pre-check blocker, server connect, countdown, and key unlock frame.
+ * Kiosk-mode student launcher with:
+ *  - Pre-login compact check card (verifying devices, offline/Wi-Fi, and Admin reachability)
+ *  - Clean modern Student Login card
+ *  - Lobby with countdown, staged/released encrypted key box (Unhide/Hide + Copy),
+ *    and verification box (Paste + Unhide/Hide + Decrypt & Open)
+ *  - No exit button or exit shortcut shown in the student window
  */
 public class LoginFrame extends JFrame implements NetworkClient.Listener {
+    private static final String CARD_CHECKING = "CHECKING";
+    private static final String CARD_CHECK_REPORT = "CHECK_REPORT";
     private static final String CARD_LOGIN = "LOGIN";
-    private static final String CARD_RED_BLOCKER = "RED_BLOCKER";
-    private static final String CARD_CONNECT = "CONNECT";
     private static final String CARD_LOBBY = "LOBBY";
+
+    private static final Color NAVY = new Color(15, 41, 66);
+    private static final Color BG_LIGHT = new Color(241, 245, 249);
+    private static final Color GREEN = new Color(21, 128, 61);
+    private static final Color AMBER = new Color(180, 83, 9);
+    private static final Color RED = new Color(185, 28, 28);
 
     private final AppConfig config;
     private final PrecheckService precheckService;
@@ -53,31 +66,49 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
     private final CardLayout cardLayout = new CardLayout();
     private final JPanel rootCards = new JPanel(cardLayout);
 
-    // Login inputs
+    // Compact Pre-login check report components
+    private final JPanel pnlReportHeader = new JPanel(new BorderLayout());
+    private final JLabel lblReportHeader = new JLabel("CONNECTION CHECK", SwingConstants.CENTER);
+    private final JTextArea txtCheckReport = new JTextArea(11, 56);
+    private final JTextField txtAdminIp = new JTextField(15);
+    private final JTextField txtAdminPort = new JTextField(6);
+    private final JButton btnProceedAnyway = new JButton("Proceed to Login");
+    private final JLabel lblReportHint = new JLabel("Checking every 2 seconds...", SwingConstants.CENTER);
+
+    // Login screen components
     private final JTextField txtStudentId = new JTextField(20);
     private final JPasswordField txtPin = new JPasswordField(20);
+    private final JButton btnTogglePin = new JButton("Show");
     private final JLabel lblCrashWarning = new JLabel("");
+    private final JLabel lblLoginEnvBadge = new JLabel("ALL CONNECTIONS OK");
+    private final JLabel lblLoginStatus = new JLabel(" ");
+    private final JButton btnLoginSubmit = new JButton("Login & Connect");
 
-    // Red blocker components
-    private final JTextArea txtBlockerIssues = new JTextArea();
-
-    // Connect inputs
-    private final JTextField txtAdminIp = new JTextField(20);
-    private final JTextField txtAdminPort = new JTextField(8);
-    private final JLabel lblConnectStatus = new JLabel("Environment OK — Ready to connect to Admin Hotspot.");
-
-    // Lobby / countdown / unlock components
+    // Lobby / countdown / key Copy+Paste+Hide/Unhide components
     private final JLabel lblLobbyHeader = new JLabel("Authenticated");
-    private final JLabel lblPackageStatus = new JLabel("Waiting for Admin to distribute encrypted paper...");
+    private final JLabel lblPackageStatus = new JLabel("Waiting for Admin to send encrypted paper...");
     private final JLabel lblUnlockCountdown = new JLabel("UNLOCK IN: --:--:--", SwingConstants.CENTER);
-    private final JPanel pnlKeyEntry = new JPanel(new GridBagLayout());
-    private final JTextField txtExamKey = new JTextField(38);
-    private final JButton btnUnlockPaper = new JButton("Decrypt & Open Exam Paper");
+    private final JLabel lblUnlockStatus = new JLabel("Key will appear below once sent/unlocked by Admin.");
     private final JButton btnRequestKey = new JButton("Request Key from Server");
-    private final JLabel lblUnlockStatus = new JLabel("Key is held securely on Admin server until unlock time.");
+
+    private final JPasswordField txtReceivedKey = new JPasswordField(32);
+    private final JButton btnToggleReceivedKey = new JButton("Unhide");
+    private final JButton btnCopyReceivedKey = new JButton("Copy Key");
+
+    private final JPasswordField txtExamKeyInput = new JPasswordField(32);
+    private final JButton btnToggleInputKey = new JButton("Unhide");
+    private final JButton btnPasteKey = new JButton("Paste");
+    private final JButton btnUnlockPaper = new JButton("Decrypt & Open Paper");
 
     private NetworkClient networkClient;
     private PdfViewerFrame viewerFrame;
+
+    private volatile String targetAdminHost;
+    private volatile int targetAdminPort;
+    private volatile boolean forceEditAdminTarget = false;
+    private volatile boolean proceededWithWarnings = false;
+    private volatile boolean authenticating = false;
+    private volatile List<String> latestEnvIssues = List.of();
 
     private volatile String currentStudentId = "";
     private volatile String currentStudentName = "";
@@ -88,14 +119,18 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
     private volatile boolean packageReady = false;
     private volatile boolean keyReleasedByServer = false;
     private volatile boolean examActive = false;
-    private volatile boolean passedPrecheckOnce = false;
     private volatile int wrongKeyAttempts = 0;
+
     private byte[] serverReleasedKey;
+    private String releasedKeyDisplayValue = "";
+    private String copiedKeyBuffer = "";
 
     public LoginFrame(AppConfig config, TamperGuard tamperGuard, boolean crashLeftoverOnStartup) {
         this.config = config;
         this.tamperGuard = tamperGuard;
         this.crashLeftoverOnStartup = crashLeftoverOnStartup;
+        this.targetAdminHost = config.defaultAdminIp;
+        this.targetAdminPort = config.serverPort;
         this.timerService = new TimerService();
         this.precheckService = new PrecheckService(config);
 
@@ -111,48 +146,152 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
         installKioskKeyGuards();
 
         if (crashLeftoverOnStartup) {
-            lblCrashWarning.setText("SECURITY NOTICE: Abnormal prior exit detected — leftover package wiped and will be reported.");
+            lblCrashWarning.setText("Notice: Prior unclean shutdown detected — leftover file wiped.");
         }
-        cardLayout.show(rootCards, CARD_LOGIN);
+
+        cardLayout.show(rootCards, CARD_CHECKING);
+        startContinuousMonitor();
     }
 
     private void buildCards() {
+        rootCards.add(buildCheckingCard(), CARD_CHECKING);
+        rootCards.add(buildCheckReportCard(), CARD_CHECK_REPORT);
         rootCards.add(buildLoginCard(), CARD_LOGIN);
-        rootCards.add(buildRedBlockerCard(), CARD_RED_BLOCKER);
-        rootCards.add(buildConnectCard(), CARD_CONNECT);
         rootCards.add(buildLobbyCard(), CARD_LOBBY);
     }
 
-    private JPanel buildLoginCard() {
+    private JPanel buildCheckingCard() {
         JPanel bg = new JPanel(new GridBagLayout());
-        bg.setBackground(new Color(240, 244, 249));
+        bg.setBackground(BG_LIGHT);
 
         JPanel card = new JPanel();
         card.setLayout(new BoxLayout(card, BoxLayout.Y_AXIS));
         card.setBackground(Color.WHITE);
         card.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(new Color(200, 210, 224)),
-                BorderFactory.createEmptyBorder(28, 36, 28, 36)
+                BorderFactory.createLineBorder(new Color(203, 213, 225), 1),
+                BorderFactory.createEmptyBorder(28, 38, 28, 38)
         ));
 
-        JLabel title = new JLabel("Secure Exam Student Kiosk");
-        title.setFont(new Font("SansSerif", Font.BOLD, 24));
+        JLabel title = new JLabel("Checking Connections & Security...");
+        title.setFont(new Font("SansSerif", Font.BOLD, 20));
+        title.setForeground(NAVY);
         title.setAlignmentX(Component.CENTER_ALIGNMENT);
         card.add(title);
-        card.add(Box.createVerticalStrut(8));
+        card.add(Box.createVerticalStrut(10));
 
-        JLabel sub = new JLabel("Local Profile Login & Pre-Exam Security Verification");
+        JLabel sub = new JLabel("Verifying camera, keyboard, Wi-Fi, and Admin server (" + targetAdminHost + ":" + targetAdminPort + ")");
         sub.setFont(new Font("SansSerif", Font.PLAIN, 13));
-        sub.setForeground(new Color(80, 90, 105));
+        sub.setForeground(new Color(100, 116, 139));
         sub.setAlignmentX(Component.CENTER_ALIGNMENT);
         card.add(sub);
-        card.add(Box.createVerticalStrut(12));
 
-        lblCrashWarning.setForeground(new Color(185, 28, 28));
-        lblCrashWarning.setFont(new Font("SansSerif", Font.BOLD, 12));
+        bg.add(card);
+        return bg;
+    }
+
+    private JPanel buildCheckReportCard() {
+        // Compact centered card instead of a sprawling full-screen box
+        JPanel bg = new JPanel(new GridBagLayout());
+        bg.setBackground(BG_LIGHT);
+
+        JPanel card = new JPanel(new BorderLayout(12, 12));
+        card.setBackground(Color.WHITE);
+        card.setPreferredSize(new Dimension(690, 440));
+        card.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(new Color(203, 213, 225), 2),
+                BorderFactory.createEmptyBorder(0, 0, 14, 0)
+        ));
+
+        pnlReportHeader.setBackground(NAVY);
+        pnlReportHeader.setBorder(BorderFactory.createEmptyBorder(12, 16, 12, 16));
+        lblReportHeader.setForeground(Color.WHITE);
+        lblReportHeader.setFont(new Font("SansSerif", Font.BOLD, 16));
+        pnlReportHeader.add(lblReportHeader, BorderLayout.CENTER);
+        card.add(pnlReportHeader, BorderLayout.NORTH);
+
+        JPanel body = new JPanel(new BorderLayout(10, 10));
+        body.setBackground(Color.WHITE);
+        body.setBorder(BorderFactory.createEmptyBorder(10, 18, 4, 18));
+
+        txtCheckReport.setEditable(false);
+        txtCheckReport.setBackground(new Color(248, 250, 252));
+        txtCheckReport.setForeground(new Color(30, 41, 59));
+        txtCheckReport.setFont(new Font("Monospaced", Font.PLAIN, 12));
+        txtCheckReport.setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
+        JScrollPane scroll = new JScrollPane(txtCheckReport);
+        scroll.setBorder(BorderFactory.createLineBorder(new Color(226, 232, 240)));
+        body.add(scroll, BorderLayout.CENTER);
+
+        JPanel controls = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 4));
+        controls.setBackground(Color.WHITE);
+
+        txtAdminIp.setText(targetAdminHost);
+        txtAdminPort.setText(String.valueOf(targetAdminPort));
+
+        controls.add(new JLabel("Admin IP:"));
+        controls.add(txtAdminIp);
+        controls.add(new JLabel("Port:"));
+        controls.add(txtAdminPort);
+
+        JButton btnApply = new JButton("Re-check");
+        btnApply.addActionListener(e -> applyAdminTargetAndRecheck());
+        controls.add(btnApply);
+
+        btnProceedAnyway.setFont(new Font("SansSerif", Font.BOLD, 12));
+        btnProceedAnyway.setBackground(GREEN);
+        btnProceedAnyway.setForeground(Color.WHITE);
+        btnProceedAnyway.addActionListener(e -> {
+            proceededWithWarnings = true;
+            forceEditAdminTarget = false;
+            cardLayout.show(rootCards, CARD_LOGIN);
+        });
+        controls.add(btnProceedAnyway);
+        body.add(controls, BorderLayout.SOUTH);
+
+        card.add(body, BorderLayout.CENTER);
+
+        lblReportHint.setFont(new Font("SansSerif", Font.PLAIN, 12));
+        lblReportHint.setForeground(new Color(100, 116, 139));
+        card.add(lblReportHint, BorderLayout.SOUTH);
+
+        bg.add(card);
+        return bg;
+    }
+
+    private JPanel buildLoginCard() {
+        JPanel bg = new JPanel(new GridBagLayout());
+        bg.setBackground(BG_LIGHT);
+
+        JPanel card = new JPanel(new BorderLayout());
+        card.setBackground(Color.WHITE);
+        card.setPreferredSize(new Dimension(500, 340));
+        card.setBorder(BorderFactory.createLineBorder(new Color(203, 213, 225), 2));
+
+        JPanel header = new JPanel(new BorderLayout());
+        header.setBackground(NAVY);
+        header.setBorder(BorderFactory.createEmptyBorder(14, 20, 14, 20));
+        JLabel title = new JLabel("Student Exam Login", SwingConstants.CENTER);
+        title.setForeground(Color.WHITE);
+        title.setFont(new Font("SansSerif", Font.BOLD, 20));
+        header.add(title, BorderLayout.CENTER);
+        card.add(header, BorderLayout.NORTH);
+
+        JPanel body = new JPanel();
+        body.setLayout(new BoxLayout(body, BoxLayout.Y_AXIS));
+        body.setBackground(Color.WHITE);
+        body.setBorder(BorderFactory.createEmptyBorder(18, 28, 22, 28));
+
+        lblLoginEnvBadge.setForeground(GREEN);
+        lblLoginEnvBadge.setFont(new Font("SansSerif", Font.BOLD, 12));
+        lblLoginEnvBadge.setAlignmentX(Component.CENTER_ALIGNMENT);
+        body.add(lblLoginEnvBadge);
+        body.add(Box.createVerticalStrut(6));
+
+        lblCrashWarning.setForeground(RED);
+        lblCrashWarning.setFont(new Font("SansSerif", Font.BOLD, 11));
         lblCrashWarning.setAlignmentX(Component.CENTER_ALIGNMENT);
-        card.add(lblCrashWarning);
-        card.add(Box.createVerticalStrut(14));
+        body.add(lblCrashWarning);
+        body.add(Box.createVerticalStrut(10));
 
         JPanel form = new JPanel(new GridBagLayout());
         form.setOpaque(false);
@@ -162,153 +301,66 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
 
         gc.gridx = 0; gc.gridy = 0;
         form.add(new JLabel("Student ID:"), gc);
-        gc.gridx = 1;
+        gc.gridx = 1; gc.gridwidth = 2;
         txtStudentId.setTransferHandler(null);
         form.add(txtStudentId, gc);
 
-        gc.gridx = 0; gc.gridy = 1;
-        form.add(new JLabel("6-Digit Enrollment PIN:"), gc);
+        gc.gridx = 0; gc.gridy = 1; gc.gridwidth = 1;
+        form.add(new JLabel("6-Digit PIN:"), gc);
         gc.gridx = 1;
+        txtPin.setColumns(14);
+        txtPin.setEchoChar('*');
         txtPin.setTransferHandler(null);
         form.add(txtPin, gc);
 
-        card.add(form);
-        card.add(Box.createVerticalStrut(12));
-
-        JTextArea checklist = new JTextArea(
-                "Pre-Flight Security Checks (Verified every 2 seconds):\n"
-                        + "  • No external USB webcam (ALLOW_INTERNAL_CAMERA=" + config.allowInternalCamera + ")\n"
-                        + "  • No external USB HID keyboard connected\n"
-                        + "  • No internet connectivity (8.8.8.8, 1.1.1.1, DNS blocked)\n"
-                        + "  • No Ethernet / mobile-data / USB tethering adapters active\n"
-                        + "  • Clipboard, printing, and disk plaintext storage disabled"
-        );
-        checklist.setEditable(false);
-        checklist.setBackground(new Color(248, 250, 252));
-        checklist.setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
-        checklist.setFont(new Font("Monospaced", Font.PLAIN, 12));
-        card.add(checklist);
-        card.add(Box.createVerticalStrut(18));
-
-        JPanel btns = new JPanel();
-        btns.setOpaque(false);
-        JButton btnProceed = new JButton("Start Environment Pre-Check");
-        btnProceed.setFont(new Font("SansSerif", Font.BOLD, 14));
-        btnProceed.addActionListener(e -> beginPrecheckPhase());
-
-        JButton btnExit = new JButton("Exit Kiosk");
-        btnExit.addActionListener(e -> shutdownKiosk());
-
-        btns.add(btnProceed);
-        btns.add(Box.createHorizontalStrut(10));
-        btns.add(btnExit);
-        card.add(btns);
-
-        bg.add(card);
-        return bg;
-    }
-
-    private JPanel buildRedBlockerCard() {
-        JPanel red = new JPanel(new BorderLayout(20, 20));
-        red.setBackground(new Color(175, 18, 18));
-        red.setBorder(BorderFactory.createEmptyBorder(60, 80, 60, 80));
-
-        JLabel header = new JLabel("ENVIRONMENT SECURITY CHECK FAILED — LOCKED", SwingConstants.CENTER);
-        header.setForeground(Color.WHITE);
-        header.setFont(new Font("SansSerif", Font.BOLD, 30));
-        red.add(header, BorderLayout.NORTH);
-
-        txtBlockerIssues.setEditable(false);
-        txtBlockerIssues.setFocusable(false);
-        txtBlockerIssues.setBackground(new Color(130, 12, 12));
-        txtBlockerIssues.setForeground(Color.WHITE);
-        txtBlockerIssues.setFont(new Font("Monospaced", Font.BOLD, 18));
-        txtBlockerIssues.setBorder(BorderFactory.createEmptyBorder(24, 24, 24, 24));
-        red.add(new JScrollPane(txtBlockerIssues), BorderLayout.CENTER);
-
-        JLabel footer = new JLabel(
-                "Resolve every item above (unplug forbidden USB devices / disconnect internet). Checking every 2 seconds...",
-                SwingConstants.CENTER
-        );
-        footer.setForeground(new Color(255, 230, 230));
-        footer.setFont(new Font("SansSerif", Font.BOLD, 16));
-        red.add(footer, BorderLayout.SOUTH);
-        return red;
-    }
-
-    private JPanel buildConnectCard() {
-        JPanel bg = new JPanel(new GridBagLayout());
-        bg.setBackground(new Color(235, 247, 239));
-
-        JPanel card = new JPanel();
-        card.setLayout(new BoxLayout(card, BoxLayout.Y_AXIS));
-        card.setBackground(Color.WHITE);
-        card.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(new Color(34, 139, 75), 2),
-                BorderFactory.createEmptyBorder(28, 36, 28, 36)
-        ));
-
-        JLabel badge = new JLabel("ENVIRONMENT OK");
-        badge.setForeground(new Color(19, 115, 51));
-        badge.setFont(new Font("SansSerif", Font.BOLD, 24));
-        badge.setAlignmentX(Component.CENTER_ALIGNMENT);
-        card.add(badge);
-        card.add(Box.createVerticalStrut(6));
-
-        lblConnectStatus.setAlignmentX(Component.CENTER_ALIGNMENT);
-        card.add(lblConnectStatus);
-        card.add(Box.createVerticalStrut(18));
-
-        JPanel form = new JPanel(new GridBagLayout());
-        form.setOpaque(false);
-        GridBagConstraints gc = new GridBagConstraints();
-        gc.insets = new Insets(6, 6, 6, 6);
-        gc.anchor = GridBagConstraints.WEST;
-
-        txtAdminIp.setText(config.defaultAdminIp);
-        txtAdminPort.setText(String.valueOf(config.serverPort));
-
-        gc.gridx = 0; gc.gridy = 0;
-        form.add(new JLabel("Admin Hotspot IP:"), gc);
-        gc.gridx = 1;
-        form.add(txtAdminIp, gc);
-
-        gc.gridx = 0; gc.gridy = 1;
-        form.add(new JLabel("TCP Port:"), gc);
-        gc.gridx = 1;
-        form.add(txtAdminPort, gc);
-
-        card.add(form);
-        card.add(Box.createVerticalStrut(16));
-
-        JPanel btns = new JPanel();
-        btns.setOpaque(false);
-        JButton btnConnect = new JButton("Connect & Verify Profile with Admin");
-        btnConnect.setFont(new Font("SansSerif", Font.BOLD, 14));
-        btnConnect.addActionListener(e -> connectToAdmin());
-
-        JButton btnBack = new JButton("Back to Login");
-        btnBack.addActionListener(e -> {
-            precheckService.stopLoop();
-            cardLayout.show(rootCards, CARD_LOGIN);
+        gc.gridx = 2;
+        btnTogglePin.addActionListener(e -> {
+            boolean hidden = txtPin.getEchoChar() != 0;
+            txtPin.setEchoChar(hidden ? (char) 0 : '*');
+            btnTogglePin.setText(hidden ? "Hide" : "Show");
         });
-        btns.add(btnConnect);
-        btns.add(Box.createHorizontalStrut(8));
-        btns.add(btnBack);
-        card.add(btns);
+        form.add(btnTogglePin, gc);
 
+        body.add(form);
+        body.add(Box.createVerticalStrut(8));
+
+        lblLoginStatus.setAlignmentX(Component.CENTER_ALIGNMENT);
+        lblLoginStatus.setForeground(new Color(100, 116, 139));
+        body.add(lblLoginStatus);
+        body.add(Box.createVerticalStrut(14));
+
+        JPanel btns = new JPanel(new FlowLayout(FlowLayout.CENTER, 10, 0));
+        btns.setOpaque(false);
+        btnLoginSubmit.setFont(new Font("SansSerif", Font.BOLD, 13));
+        btnLoginSubmit.setBackground(new Color(15, 76, 129));
+        btnLoginSubmit.setForeground(Color.WHITE);
+        btnLoginSubmit.addActionListener(e -> connectAndLoginToAdmin());
+
+        JButton btnViewChecks = new JButton("Connection Checks");
+        btnViewChecks.addActionListener(e -> {
+            forceEditAdminTarget = true;
+            cardLayout.show(rootCards, CARD_CHECK_REPORT);
+        });
+
+        btns.add(btnLoginSubmit);
+        btns.add(btnViewChecks);
+        body.add(btns);
+
+        card.add(body, BorderLayout.CENTER);
         bg.add(card);
         return bg;
     }
 
     private JPanel buildLobbyCard() {
         JPanel panel = new JPanel(new BorderLayout(16, 16));
-        panel.setBackground(new Color(244, 247, 251));
-        panel.setBorder(BorderFactory.createEmptyBorder(30, 50, 30, 50));
+        panel.setBackground(BG_LIGHT);
 
         JPanel top = new JPanel(new BorderLayout());
-        top.setOpaque(false);
-        lblLobbyHeader.setFont(new Font("SansSerif", Font.BOLD, 20));
+        top.setBackground(NAVY);
+        top.setBorder(BorderFactory.createEmptyBorder(12, 24, 12, 24));
+
+        lblLobbyHeader.setFont(new Font("SansSerif", Font.BOLD, 17));
+        lblLobbyHeader.setForeground(Color.WHITE);
         top.add(lblLobbyHeader, BorderLayout.WEST);
 
         JButton btnLogout = new JButton("Logout");
@@ -316,56 +368,136 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
         top.add(btnLogout, BorderLayout.EAST);
         panel.add(top, BorderLayout.NORTH);
 
-        JPanel center = new JPanel();
-        center.setLayout(new BoxLayout(center, BoxLayout.Y_AXIS));
-        center.setBackground(Color.WHITE);
-        center.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(new Color(205, 215, 228)),
-                BorderFactory.createEmptyBorder(30, 30, 30, 30)
+        JPanel bodyWrap = new JPanel(new GridBagLayout());
+        bodyWrap.setBackground(BG_LIGHT);
+
+        JPanel mainCard = new JPanel();
+        mainCard.setLayout(new BoxLayout(mainCard, BoxLayout.Y_AXIS));
+        mainCard.setBackground(Color.WHITE);
+        mainCard.setPreferredSize(new Dimension(860, 440));
+        mainCard.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(new Color(203, 213, 225), 2),
+                BorderFactory.createEmptyBorder(26, 32, 26, 32)
         ));
 
-        lblUnlockCountdown.setFont(new Font("Monospaced", Font.BOLD, 38));
+        lblUnlockCountdown.setFont(new Font("Monospaced", Font.BOLD, 40));
         lblUnlockCountdown.setForeground(new Color(15, 76, 129));
         lblUnlockCountdown.setAlignmentX(Component.CENTER_ALIGNMENT);
-        center.add(lblUnlockCountdown);
-        center.add(Box.createVerticalStrut(16));
+        mainCard.add(lblUnlockCountdown);
+        mainCard.add(Box.createVerticalStrut(10));
 
-        lblPackageStatus.setFont(new Font("SansSerif", Font.BOLD, 16));
+        lblPackageStatus.setFont(new Font("SansSerif", Font.BOLD, 15));
+        lblPackageStatus.setForeground(new Color(30, 41, 59));
         lblPackageStatus.setAlignmentX(Component.CENTER_ALIGNMENT);
-        center.add(lblPackageStatus);
-        center.add(Box.createVerticalStrut(12));
+        mainCard.add(lblPackageStatus);
+        mainCard.add(Box.createVerticalStrut(8));
 
-        lblUnlockStatus.setFont(new Font("SansSerif", Font.PLAIN, 14));
+        lblUnlockStatus.setFont(new Font("SansSerif", Font.PLAIN, 13));
+        lblUnlockStatus.setForeground(new Color(100, 116, 139));
         lblUnlockStatus.setAlignmentX(Component.CENTER_ALIGNMENT);
-        center.add(lblUnlockStatus);
-        center.add(Box.createVerticalStrut(16));
+        mainCard.add(lblUnlockStatus);
+        mainCard.add(Box.createVerticalStrut(14));
 
         btnRequestKey.setAlignmentX(Component.CENTER_ALIGNMENT);
+        btnRequestKey.setBackground(new Color(15, 76, 129));
+        btnRequestKey.setForeground(Color.WHITE);
+        btnRequestKey.setFont(new Font("SansSerif", Font.BOLD, 13));
         btnRequestKey.addActionListener(e -> {
             if (networkClient != null && networkClient.isConnected()) {
                 networkClient.sendKeyRequest();
             }
         });
-        center.add(btnRequestKey);
-        center.add(Box.createVerticalStrut(20));
+        mainCard.add(btnRequestKey);
+        mainCard.add(Box.createVerticalStrut(18));
 
-        pnlKeyEntry.setOpaque(false);
+        // Key Receive + Copy/Paste + Hide/Unhide Box
+        JPanel keyPanel = new JPanel(new GridBagLayout());
+        keyPanel.setBackground(new Color(248, 250, 252));
+        keyPanel.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createTitledBorder("Exam Decryption Key (Copy & Paste)"),
+                BorderFactory.createEmptyBorder(10, 14, 12, 14)
+        ));
         GridBagConstraints gc = new GridBagConstraints();
         gc.insets = new Insets(6, 6, 6, 6);
-        gc.gridx = 0; gc.gridy = 0;
-        pnlKeyEntry.add(new JLabel("Enter Exam Key (XXXX-XXXX-...):"), gc);
-        gc.gridx = 1;
-        txtExamKey.setFont(new Font("Monospaced", Font.BOLD, 14));
-        txtExamKey.setTransferHandler(null);
-        pnlKeyEntry.add(txtExamKey, gc);
-        gc.gridx = 2;
-        btnUnlockPaper.addActionListener(e -> attemptDecryptAndOpen());
-        pnlKeyEntry.add(btnUnlockPaper, gc);
-        pnlKeyEntry.setVisible(false);
+        gc.anchor = GridBagConstraints.WEST;
 
-        center.add(pnlKeyEntry);
-        panel.add(center, BorderLayout.CENTER);
+        // Row 0: Received key from Admin (masked + Unhide/Hide + Copy)
+        gc.gridx = 0; gc.gridy = 0;
+        keyPanel.add(new JLabel("Received Key:"), gc);
+
+        gc.gridx = 1;
+        txtReceivedKey.setEditable(false);
+        txtReceivedKey.setEchoChar('*');
+        txtReceivedKey.setFont(new Font("Monospaced", Font.BOLD, 13));
+        txtReceivedKey.setTransferHandler(null);
+        keyPanel.add(txtReceivedKey, gc);
+
+        gc.gridx = 2;
+        btnToggleReceivedKey.setEnabled(false);
+        btnToggleReceivedKey.addActionListener(e -> {
+            boolean hidden = txtReceivedKey.getEchoChar() != 0;
+            txtReceivedKey.setEchoChar(hidden ? (char) 0 : '*');
+            btnToggleReceivedKey.setText(hidden ? "Hide" : "Unhide");
+        });
+        keyPanel.add(btnToggleReceivedKey, gc);
+
+        gc.gridx = 3;
+        btnCopyReceivedKey.setEnabled(false);
+        btnCopyReceivedKey.addActionListener(e -> copyReceivedKeyToAppBuffer());
+        keyPanel.add(btnCopyReceivedKey, gc);
+
+        // Row 1: Paste / Enter key box (masked + Unhide/Hide + Paste + Decrypt & Open)
+        gc.gridx = 0; gc.gridy = 1;
+        keyPanel.add(new JLabel("Paste Key Here:"), gc);
+
+        gc.gridx = 1;
+        txtExamKeyInput.setEchoChar('*');
+        txtExamKeyInput.setFont(new Font("Monospaced", Font.BOLD, 13));
+        txtExamKeyInput.setTransferHandler(null);
+        keyPanel.add(txtExamKeyInput, gc);
+
+        gc.gridx = 2;
+        btnToggleInputKey.addActionListener(e -> {
+            boolean hidden = txtExamKeyInput.getEchoChar() != 0;
+            txtExamKeyInput.setEchoChar(hidden ? (char) 0 : '*');
+            btnToggleInputKey.setText(hidden ? "Hide" : "Unhide");
+        });
+        keyPanel.add(btnToggleInputKey, gc);
+
+        gc.gridx = 3;
+        btnPasteKey.setEnabled(false);
+        btnPasteKey.addActionListener(e -> pasteKeyFromAppBuffer());
+        keyPanel.add(btnPasteKey, gc);
+
+        gc.gridx = 4;
+        btnUnlockPaper.setBackground(GREEN);
+        btnUnlockPaper.setForeground(Color.WHITE);
+        btnUnlockPaper.setFont(new Font("SansSerif", Font.BOLD, 13));
+        btnUnlockPaper.addActionListener(e -> attemptDecryptAndOpen());
+        keyPanel.add(btnUnlockPaper, gc);
+
+        mainCard.add(keyPanel);
+        bodyWrap.add(mainCard);
+        panel.add(bodyWrap, BorderLayout.CENTER);
         return panel;
+    }
+
+    private void copyReceivedKeyToAppBuffer() {
+        if (releasedKeyDisplayValue == null || releasedKeyDisplayValue.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "No unlocked key received yet.");
+            return;
+        }
+        copiedKeyBuffer = releasedKeyDisplayValue;
+        btnPasteKey.setEnabled(true);
+        lblUnlockStatus.setText("Key copied securely. Click 'Paste' in the verification box and open the paper.");
+    }
+
+    private void pasteKeyFromAppBuffer() {
+        if (copiedKeyBuffer == null || copiedKeyBuffer.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "Click 'Copy Key' first after the key is received.");
+            return;
+        }
+        txtExamKeyInput.setText(copiedKeyBuffer);
     }
 
     private void installKioskKeyGuards() {
@@ -377,6 +509,12 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
             if (!isActive()) return false;
             if (e.getID() == KeyEvent.KEY_PRESSED) {
                 int code = e.getKeyCode();
+                if ((e.isControlDown() && e.isShiftDown() && code == KeyEvent.VK_Q)
+                        || (e.isControlDown() && e.isAltDown() && code == KeyEvent.VK_DELETE)) {
+                    e.consume();
+                    SwingUtilities.invokeLater(this::shutdownKiosk);
+                    return true;
+                }
                 if ((e.isAltDown() && (code == KeyEvent.VK_F4 || code == KeyEvent.VK_TAB))
                         || code == KeyEvent.VK_PRINTSCREEN
                         || (e.isControlDown() && (code == KeyEvent.VK_P || code == KeyEvent.VK_C
@@ -390,7 +528,111 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
         KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(dispatcher);
     }
 
-    private void beginPrecheckPhase() {
+    private void startContinuousMonitor() {
+        precheckService.startMonitorLoop(
+                () -> targetAdminHost,
+                () -> targetAdminPort,
+                () -> networkClient == null || !networkClient.isConnected(),
+                this::onMonitorTick
+        );
+    }
+
+    private void applyAdminTargetAndRecheck() {
+        String host = txtAdminIp.getText().trim();
+        int port;
+        try {
+            port = Integer.parseInt(txtAdminPort.getText().trim());
+            if (host.isEmpty() || port <= 0 || port > 65535) {
+                throw new NumberFormatException();
+            }
+        } catch (NumberFormatException e) {
+            JOptionPane.showMessageDialog(this, "Enter a valid Admin IP and TCP port (1-65535).");
+            return;
+        }
+        targetAdminHost = host;
+        targetAdminPort = port;
+        forceEditAdminTarget = false;
+        lblReportHint.setText("Checking " + host + ":" + port + "...");
+        startContinuousMonitor();
+    }
+
+    private void onMonitorTick(PrecheckService.CheckResult envResult, PrecheckService.CheckItem adminCheck) {
+        SwingUtilities.invokeLater(() -> {
+            latestEnvIssues = envResult.issues();
+
+            // Once authenticated, keep checking/reporting advisory warnings; only stop if Admin disconnects
+            if (networkClient != null && networkClient.isConnected()) {
+                networkClient.sendPrecheckStatus(true, List.of(), envResult.issues());
+                return;
+            }
+
+            boolean adminReachable = adminCheck != null && adminCheck.passed();
+
+            if (!adminReachable) {
+                proceededWithWarnings = false;
+                pnlReportHeader.setBackground(RED);
+                lblReportHeader.setText("ADMIN UNREACHABLE — CHECK CONNECTIONS");
+                txtCheckReport.setText(formatCheckReport(envResult.items(), adminCheck));
+                btnProceedAnyway.setEnabled(false);
+                btnProceedAnyway.setText("Waiting for Admin...");
+                lblReportHint.setText("Connect to Admin Wi-Fi hotspot or update IP above.");
+                cardLayout.show(rootCards, CARD_CHECK_REPORT);
+                return;
+            }
+
+            if (!forceEditAdminTarget && (envResult.passed() || proceededWithWarnings)) {
+                if (envResult.passed()) {
+                    lblLoginEnvBadge.setText("ALL CONNECTIONS OK (" + targetAdminHost + ":" + targetAdminPort + ")");
+                    lblLoginEnvBadge.setForeground(GREEN);
+                } else {
+                    lblLoginEnvBadge.setText("ADMIN CONNECTED (" + targetAdminHost + ":" + targetAdminPort + ") — "
+                            + envResult.issues().size() + " WARNING(S)");
+                    lblLoginEnvBadge.setForeground(AMBER);
+                }
+                if (!authenticating) {
+                    cardLayout.show(rootCards, CARD_LOGIN);
+                }
+                return;
+            }
+
+            pnlReportHeader.setBackground(envResult.passed() ? GREEN : AMBER);
+            lblReportHeader.setText(envResult.passed() ? "ALL CHECKS PASSED" : "SYSTEM CHECK WARNINGS");
+            txtCheckReport.setText(formatCheckReport(envResult.items(), adminCheck));
+            btnProceedAnyway.setEnabled(true);
+            btnProceedAnyway.setText("Proceed to Login");
+            lblReportHint.setText("Admin " + targetAdminHost + ":" + targetAdminPort + " reachable. Click Proceed to Login.");
+            cardLayout.show(rootCards, CARD_CHECK_REPORT);
+        });
+    }
+
+    static String formatCheckReport(List<PrecheckService.CheckItem> envItems, PrecheckService.CheckItem adminItem) {
+        List<PrecheckService.CheckItem> all = new ArrayList<>(envItems);
+        if (adminItem != null) {
+            all.add(adminItem);
+        }
+        StringBuilder failed = new StringBuilder();
+        StringBuilder passed = new StringBuilder();
+        int failCount = 0;
+        for (PrecheckService.CheckItem item : all) {
+            if (!item.passed()) {
+                failCount++;
+                failed.append(" [FAILED] ").append(item.checkName())
+                        .append(" -> ").append(item.detail()).append("\n");
+            } else {
+                passed.append(" [OK]     ").append(item.checkName())
+                        .append(" -> ").append(item.detail()).append("\n");
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        if (failCount > 0) {
+            sb.append("ISSUES FOUND (").append(failCount).append("):\n");
+            sb.append(failed).append("\n");
+        }
+        sb.append("PASSED:\n").append(passed);
+        return sb.toString();
+    }
+
+    private void connectAndLoginToAdmin() {
         String sid = txtStudentId.getText().trim();
         char[] pinChars = txtPin.getPassword();
         if (sid.isEmpty() || pinChars.length != 6) {
@@ -398,78 +640,42 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
             JOptionPane.showMessageDialog(this, "Enter a valid Student ID and 6-digit PIN.");
             return;
         }
-        CryptoService.wipe(pinChars);
-        currentStudentId = sid;
-        passedPrecheckOnce = false;
-
-        precheckService.startLoop(this::onPrecheckResult);
-    }
-
-    private void onPrecheckResult(PrecheckService.CheckResult result) {
-        SwingUtilities.invokeLater(() -> {
-            if (result.passed()) {
-                if (networkClient != null && networkClient.isConnected()) {
-                    networkClient.sendPrecheckStatus(true, List.of());
-                    return;
-                }
-                if (!passedPrecheckOnce) {
-                    passedPrecheckOnce = true;
-                    cardLayout.show(rootCards, CARD_CONNECT);
-                }
-            } else {
-                StringBuilder sb = new StringBuilder();
-                for (int i = 0; i < result.issues().size(); i++) {
-                    sb.append(i + 1).append(". ").append(result.issues().get(i)).append("\n\n");
-                }
-                txtBlockerIssues.setText(sb.toString());
-
-                if (networkClient != null && networkClient.isConnected()) {
-                    networkClient.sendPrecheckStatus(false, result.issues());
-                    if (packageReady || examActive) {
-                        handleTamperTermination("Forbidden device or internet detected during exam:\n" + sb);
-                        return;
-                    }
-                }
-                passedPrecheckOnce = false;
-                cardLayout.show(rootCards, CARD_RED_BLOCKER);
-            }
-        });
-    }
-
-    private void connectToAdmin() {
-        String host = txtAdminIp.getText().trim();
-        int port;
-        try {
-            port = Integer.parseInt(txtAdminPort.getText().trim());
-        } catch (NumberFormatException e) {
-            JOptionPane.showMessageDialog(this, "Invalid TCP port.");
-            return;
-        }
-        char[] pinChars = txtPin.getPassword();
         String pin = new String(pinChars);
         CryptoService.wipe(pinChars);
+        currentStudentId = sid;
 
-        lblConnectStatus.setText("Connecting and authenticating via PBKDF2 challenge-response...");
+        authenticating = true;
+        btnLoginSubmit.setEnabled(false);
+        lblLoginStatus.setText("Authenticating with " + targetAdminHost + ":" + targetAdminPort + "...");
+
         new Thread(() -> {
             try {
                 networkClient = new NetworkClient(config, timerService, tamperGuard, this);
-                networkClient.connectAndAuthenticate(host, port, currentStudentId, pin, crashLeftoverOnStartup);
-                networkClient.sendPrecheckStatus(true, List.of());
+                networkClient.connectAndAuthenticate(targetAdminHost, targetAdminPort, sid, pin, crashLeftoverOnStartup);
+                networkClient.sendPrecheckStatus(true, List.of(), latestEnvIssues);
             } catch (Exception ex) {
                 SwingUtilities.invokeLater(() -> {
-                    lblConnectStatus.setText("Connection/Auth failed: " + ex.getMessage());
-                    JOptionPane.showMessageDialog(this, "Connection failed:\n" + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
+                    authenticating = false;
+                    btnLoginSubmit.setEnabled(true);
+                    lblLoginStatus.setText("Failed: " + ex.getMessage());
+                    JOptionPane.showMessageDialog(this, "Connection/Login failed:\n" + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
                 });
             }
         }, "ConnectThread").start();
     }
 
     private void attemptDecryptAndOpen() {
-        if (!packageReady || !keyReleasedByServer || serverReleasedKey == null) {
-            JOptionPane.showMessageDialog(this, "Server has not released the exam key yet.");
+        if (!packageReady) {
+            JOptionPane.showMessageDialog(this, "Waiting for Admin to send the encrypted exam paper.");
             return;
         }
-        String entered = txtExamKey.getText().trim();
+        if (!keyReleasedByServer || serverReleasedKey == null) {
+            JOptionPane.showMessageDialog(this, "Exam key is locked until unlock time.");
+            return;
+        }
+        char[] enteredChars = txtExamKeyInput.getPassword();
+        String entered = new String(enteredChars).trim();
+        CryptoService.wipe(enteredChars);
         byte[] enteredKey = null;
         try {
             enteredKey = CryptoService.decodeGroupedBase32(entered);
@@ -488,11 +694,13 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
                 return;
             }
 
-            // Key verified; wipe key copies from memory before opening viewer
             CryptoService.wipe(enteredKey);
             CryptoService.wipe(serverReleasedKey);
             serverReleasedKey = null;
-            txtExamKey.setText("");
+            releasedKeyDisplayValue = "";
+            copiedKeyBuffer = "";
+            txtReceivedKey.setText("");
+            txtExamKeyInput.setText("");
 
             examActive = true;
             networkClient.sendPaperOpened();
@@ -502,7 +710,8 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
                     currentStudentId,
                     currentStudentName,
                     currentExamId,
-                    () -> logoutAndReset("Student finished exam")
+                    () -> logoutAndReset("Student finished exam"),
+                    this::shutdownKiosk
             );
             setVisible(false);
             viewerFrame.setVisible(true);
@@ -553,6 +762,8 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
         keyReleasedByServer = false;
         CryptoService.wipe(serverReleasedKey);
         serverReleasedKey = null;
+        releasedKeyDisplayValue = "";
+        copiedKeyBuffer = "";
         timerService.stop();
         tamperGuard.wipeTrackedPackage();
         if (viewerFrame != null) {
@@ -563,7 +774,7 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
             networkClient.close();
         }
         setVisible(true);
-        JOptionPane.showMessageDialog(this, "SECURITY LOCKOUT / DESTROYED:\n" + reason, "Tamper Alert", JOptionPane.ERROR_MESSAGE);
+        JOptionPane.showMessageDialog(this, "SESSION STOPPED:\n" + reason, "Connection / Security Alert", JOptionPane.ERROR_MESSAGE);
         resetToLogin();
     }
 
@@ -571,6 +782,8 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
         examActive = false;
         CryptoService.wipe(serverReleasedKey);
         serverReleasedKey = null;
+        releasedKeyDisplayValue = "";
+        copiedKeyBuffer = "";
         timerService.stop();
         tamperGuard.wipeTrackedPackage();
         if (viewerFrame != null) {
@@ -585,22 +798,51 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
     }
 
     private void resetToLogin() {
-        precheckService.stopLoop();
+        authenticating = false;
+        proceededWithWarnings = false;
+        forceEditAdminTarget = false;
+        btnLoginSubmit.setEnabled(true);
+        lblLoginStatus.setText(" ");
         packageReady = false;
         keyReleasedByServer = false;
         wrongKeyAttempts = 0;
-        pnlKeyEntry.setVisible(false);
+        releasedKeyDisplayValue = "";
+        copiedKeyBuffer = "";
+        txtReceivedKey.setText("");
+        txtReceivedKey.setEchoChar('*');
+        btnToggleReceivedKey.setText("Unhide");
+        btnToggleReceivedKey.setEnabled(false);
+        btnCopyReceivedKey.setEnabled(false);
+        txtExamKeyInput.setText("");
+        txtExamKeyInput.setEchoChar('*');
+        btnToggleInputKey.setText("Unhide");
+        btnPasteKey.setEnabled(false);
         txtPin.setText("");
-        txtExamKey.setText("");
         setVisible(true);
-        cardLayout.show(rootCards, CARD_LOGIN);
+        cardLayout.show(rootCards, CARD_CHECKING);
+        startContinuousMonitor();
     }
 
     private void shutdownKiosk() {
+        examActive = false;
+        CryptoService.wipe(serverReleasedKey);
+        serverReleasedKey = null;
+        releasedKeyDisplayValue = "";
+        copiedKeyBuffer = "";
         precheckService.stopLoop();
         timerService.stop();
         tamperGuard.wipeTrackedPackage();
-        if (networkClient != null) networkClient.close();
+        if (viewerFrame != null) {
+            viewerFrame.closeAndWipe();
+            viewerFrame = null;
+        }
+        if (networkClient != null) {
+            if (networkClient.isConnected()) {
+                networkClient.sendLogout("Stopped via hidden exit shortcut");
+            }
+            networkClient.close();
+        }
+        dispose();
         System.exit(0);
     }
 
@@ -609,7 +851,9 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
     public void onAuthSuccess(String studentName, String centerId, JsonObject examInfo) {
         this.currentStudentName = studentName;
         SwingUtilities.invokeLater(() -> {
-            lblLobbyHeader.setText("Connected: " + currentStudentId + " — " + studentName + " (Center: " + centerId + ")");
+            authenticating = false;
+            btnLoginSubmit.setEnabled(true);
+            lblLobbyHeader.setText("Student: " + currentStudentId + " — " + studentName + " (Center: " + centerId + ")");
             applyExamInfo(examInfo);
             cardLayout.show(rootCards, CARD_LOBBY);
         });
@@ -631,7 +875,7 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
                 sec -> SwingUtilities.invokeLater(() ->
                         lblUnlockCountdown.setText("UNLOCK IN: " + TimerService.formatHms(sec))),
                 () -> {
-                    if (packageReady && networkClient != null && networkClient.isConnected()) {
+                    if (networkClient != null && networkClient.isConnected()) {
                         networkClient.sendKeyRequest();
                     }
                 }
@@ -641,7 +885,7 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
     @Override
     public void onPackageProgress(int receivedChunks, int totalChunks) {
         SwingUtilities.invokeLater(() ->
-                lblPackageStatus.setText("Receiving encrypted package: chunk " + receivedChunks + " / " + totalChunks));
+                lblPackageStatus.setText("Receiving encrypted paper: chunk " + receivedChunks + " / " + totalChunks));
     }
 
     @Override
@@ -661,7 +905,7 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
         });
 
         SwingUtilities.invokeLater(() -> {
-            lblPackageStatus.setText("Encrypted Package Received & Integrity Verified (" + examId + ")");
+            lblPackageStatus.setText("Encrypted Paper Ready (" + examId + ")");
             if (timerService.currentServerTimeMs() >= unlockMs && networkClient != null) {
                 networkClient.sendKeyRequest();
             }
@@ -669,10 +913,21 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
     }
 
     @Override
+    public void onKeyStaged(String lockedPreview, String reason, long unlockMs) {
+        SwingUtilities.invokeLater(() -> {
+            txtReceivedKey.setText("LOCKED-" + lockedPreview);
+            btnToggleReceivedKey.setEnabled(true);
+            btnCopyReceivedKey.setEnabled(false);
+            btnPasteKey.setEnabled(false);
+            lblUnlockStatus.setText(reason);
+        });
+    }
+
+    @Override
     public void onKeyResponse(boolean allowed, String reason, String wrappedKeyB64, String fileSha256, String examId, int durMin, long unlockMs) {
         SwingUtilities.invokeLater(() -> {
             if (!allowed) {
-                lblUnlockStatus.setText("Key request denied by Contract Engine: " + reason);
+                lblUnlockStatus.setText("Key locked/denied: " + reason);
                 return;
             }
             try {
@@ -680,10 +935,15 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
                 serverReleasedKey = networkClient.unwrapSessionExamKey(wrappedKeyB64);
                 expectedFileSha256 = fileSha256;
                 keyReleasedByServer = true;
-                lblUnlockStatus.setText("Server released key! Enter the Exam Key provided by Admin:");
-                pnlKeyEntry.setVisible(true);
-                txtExamKey.requestFocusInWindow();
-                revalidate();
+
+                releasedKeyDisplayValue = CryptoService.encodeGroupedBase32(serverReleasedKey);
+                txtReceivedKey.setText(releasedKeyDisplayValue);
+                txtReceivedKey.setEchoChar('*');
+                btnToggleReceivedKey.setText("Unhide");
+                btnToggleReceivedKey.setEnabled(true);
+                btnCopyReceivedKey.setEnabled(true);
+
+                lblUnlockStatus.setText("Encrypted key unlocked! Click 'Copy Key' then 'Paste' into the box below.");
             } catch (Exception e) {
                 lblUnlockStatus.setText("Failed to unwrap session key: " + e.getMessage());
             }

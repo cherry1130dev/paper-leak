@@ -231,3 +231,34 @@ def test_protocol_wrong_key_lockout_and_tamper_destroy(tmp_path: Path):
         c1.close()
         c2.close()
         server.stop()
+
+
+def test_send_encrypted_key_stages_before_unlock_and_releases_after(tmp_path: Path):
+    server, port, bc, profiles, exam, plaintext = _start_test_server(tmp_path, unlock_offset_ms=30_000)
+    c1 = MockStudentClient("127.0.0.1", port, "STU1", "123456")
+    try:
+        c1.authenticate()
+        c1.send("PRECHECK_STATUS", {"passed": True, "issues": []}, exam_id=exam.exam_id)
+        time.sleep(0.1)
+
+        # Before unlock time: staged locked preview only (never raw key)
+        res_early = server.send_encrypted_key_to_students(["STU1"])
+        assert "Staged" in res_early["STU1"]
+        staged_msg = c1.recv()
+        assert staged_msg["type"] == "KEY_RESPONSE"
+        assert staged_msg["payload"]["allowed"] is False
+        assert staged_msg["payload"]["staged_locked"] is True
+        assert "wrapped_key" not in staged_msg["payload"]
+
+        # After unlock time: releases AES-GCM wrapped key
+        exam.unlock_timestamp_ms = now_ms() - 1_000
+        res_open = server.send_encrypted_key_to_students(["STU1"])
+        assert "Released" in res_open["STU1"]
+        ok_msg = c1.recv()
+        assert ok_msg["type"] == "KEY_RESPONSE"
+        assert ok_msg["payload"]["allowed"] is True
+        unwrapped = unwrap_key_from_session(ok_msg["payload"]["wrapped_key"], c1.session_key)
+        assert unwrapped == exam.exam_key
+    finally:
+        c1.close()
+        server.stop()

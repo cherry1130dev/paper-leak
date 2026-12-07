@@ -403,6 +403,7 @@ class ClientHandler(threading.Thread):
         assert self.student_id is not None
         passed = bool(payload.get("passed", False))
         issues = [str(i) for i in (payload.get("issues") or [])]
+        warnings = [str(w) for w in (payload.get("warnings") or [])]
         live = self.server.profiles.get_live_state(self.student_id)
 
         if live.destroyed or live.locked_out:
@@ -425,16 +426,16 @@ class ClientHandler(threading.Thread):
                 self.student_id,
                 status=new_status,
                 precheck_passed=True,
-                precheck_issues=[],
+                precheck_issues=warnings,
             )
             if not was_passed:
-                self.server.blockchain.add_event(
-                    "PRECHECK_PASSED",
-                    {
-                        "student_id": self.student_id,
-                        "exam_id": self.server.current_exam_id(),
-                    },
-                )
+                event_data: dict[str, Any] = {
+                    "student_id": self.student_id,
+                    "exam_id": self.server.current_exam_id(),
+                }
+                if warnings:
+                    event_data["advisory_warnings"] = warnings
+                self.server.blockchain.add_event("PRECHECK_PASSED", event_data)
         else:
             if live.status in {STATUS_PAPER_RECEIVED, STATUS_UNLOCKED}:
                 self.server.trigger_tamper(
@@ -731,6 +732,87 @@ class AdminTCPServer:
     def current_exam_id(self) -> str:
         with self._state_lock:
             return self._exam.exam_id if self._exam else ""
+
+    def send_encrypted_key_to_students(self, student_ids: list[str] | None = None) -> dict[str, str]:
+        """
+        Send the encrypted/wrapped key to eligible connected students:
+         - At/after unlock time (and precheck passed): evaluates ContractEngine and sends session-wrapped exam key.
+         - Before unlock time: sends a locked-preview token only (actual exam key is NEVER sent early).
+        """
+        exam = self.get_exam()
+        if exam is None:
+            raise RuntimeError("No exam session scheduled.")
+
+        targets = student_ids if student_ids is not None else list(exam.authorized_student_ids)
+        results: dict[str, str] = {}
+        current_ms = now_ms()
+
+        for sid in targets:
+            with self._state_lock:
+                handler = self._clients.get(sid)
+            if handler is None or not handler.authenticated or handler.session_key is None:
+                results[sid] = "Skipped (Offline)"
+                continue
+
+            profile = self.profiles.get_profile(sid)
+            live = self.profiles.get_live_state(sid)
+            if profile is None or not profile.allowed or live.destroyed or live.locked_out:
+                results[sid] = f"Skipped ({live.status if profile else 'Unknown'})"
+                continue
+
+            if current_ms >= exam.unlock_timestamp_ms:
+                decision = self.contract_engine.evaluate("KEY_RELEASE", sid, exam, server_time_ms=current_ms)
+                if not decision.allowed:
+                    handler.send_envelope(
+                        "KEY_RESPONSE",
+                        {
+                            "allowed": False,
+                            "reason": decision.reason,
+                            "event_type": decision.event_type,
+                            "server_time_ms": current_ms,
+                        },
+                        exam_id=exam.exam_id,
+                        sign=True,
+                    )
+                    results[sid] = f"Blocked: {decision.reason}"
+                else:
+                    wrapped = wrap_key_for_session(exam.exam_key, handler.session_key)
+                    handler.send_envelope(
+                        "KEY_RESPONSE",
+                        {
+                            "allowed": True,
+                            "wrapped_key": wrapped,
+                            "file_sha256": exam.file_sha256,
+                            "exam_id": exam.exam_id,
+                            "duration_minutes": exam.duration_minutes,
+                            "unlock_timestamp_ms": exam.unlock_timestamp_ms,
+                            "server_time_ms": current_ms,
+                        },
+                        exam_id=exam.exam_id,
+                        sign=True,
+                    )
+                    results[sid] = "Released (Wrapped AES-GCM Key Sent)"
+            else:
+                # Before unlock time: send an opaque locked reference token (cannot decrypt paper!)
+                locked_preview = base64.b64encode(secrets.token_bytes(24)).decode("ascii")
+                handler.send_envelope(
+                    "KEY_RESPONSE",
+                    {
+                        "allowed": False,
+                        "staged_locked": True,
+                        "locked_preview": locked_preview,
+                        "exam_id": exam.exam_id,
+                        "unlock_timestamp_ms": exam.unlock_timestamp_ms,
+                        "server_time_ms": current_ms,
+                        "reason": "Encrypted key staged on student terminal (locked until unlock time).",
+                    },
+                    exam_id=exam.exam_id,
+                    sign=True,
+                )
+                results[sid] = "Staged (Locked until unlock time)"
+
+        self.notify_ui()
+        return results
 
     def distribute_package(self, student_ids: list[str] | None = None) -> dict[str, str]:
         """

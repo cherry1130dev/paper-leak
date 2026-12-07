@@ -31,6 +31,7 @@ public class NetworkClient {
         void onPackageProgress(int receivedChunks, int totalChunks);
         void onPackageReady(String examId, long unlockTimestampMs, int durationMinutes, String fileSha256, String packageSha256);
         void onKeyResponse(boolean allowed, String reason, String wrappedKeyB64, String fileSha256, String examId, int durationMinutes, long unlockTimestampMs);
+        default void onKeyStaged(String lockedPreview, String reason, long unlockTimestampMs) {}
         void onDestroyCommand(String reason);
         void onServerError(String code, String message);
         void onConnectionLost(String reason);
@@ -150,13 +151,37 @@ public class NetworkClient {
             this.currentExamId = examInfo.get("exam_id").getAsString();
         }
 
-        socket.setSoTimeout(0);
+        socket.setSoTimeout(15000);
         running = true;
         Thread readerThread = new Thread(this::readLoop, "StudentNetReader");
         readerThread.setDaemon(true);
         readerThread.start();
 
+        Thread heartbeatThread = new Thread(this::heartbeatLoop, "StudentNetHeartbeat");
+        heartbeatThread.setDaemon(true);
+        heartbeatThread.start();
+
         listener.onAuthSuccess(name, centerId, examInfo);
+    }
+
+    private void heartbeatLoop() {
+        while (running) {
+            try {
+                Thread.sleep(5000);
+                if (running) {
+                    sendTimeSync();
+                }
+            } catch (InterruptedException e) {
+                break;
+            } catch (Exception e) {
+                if (!intentionalClose && running) {
+                    tamperGuard.wipeTrackedPackage();
+                    running = false;
+                    listener.onConnectionLost("Disconnected from Admin laptop: " + e.getMessage());
+                }
+                break;
+            }
+        }
     }
 
     private JsonObject readLineBlocking() throws IOException {
@@ -170,7 +195,16 @@ public class NetworkClient {
     private void readLoop() {
         try {
             String line;
-            while (running && (line = reader.readLine()) != null) {
+            while (running) {
+                line = reader.readLine();
+                if (line == null) {
+                    if (!intentionalClose && running) {
+                        tamperGuard.wipeTrackedPackage();
+                        running = false;
+                        listener.onConnectionLost("Admin laptop closed the connection.");
+                    }
+                    break;
+                }
                 line = line.trim();
                 if (line.isEmpty()) continue;
                 JsonObject msg = JsonParser.parseString(line).getAsJsonObject();
@@ -179,6 +213,7 @@ public class NetworkClient {
         } catch (IOException e) {
             if (!intentionalClose && running) {
                 tamperGuard.wipeTrackedPackage();
+                running = false;
                 listener.onConnectionLost("Connection to Admin lost: " + e.getMessage());
             }
         } finally {
@@ -235,8 +270,10 @@ public class NetworkClient {
             case "PACKAGE_DATA" -> handlePackageData(payload);
             case "KEY_RESPONSE" -> {
                 boolean allowed = payload.get("allowed").getAsBoolean();
+                boolean stagedLocked = payload.has("staged_locked") && payload.get("staged_locked").getAsBoolean();
                 String reason = payload.has("reason") ? payload.get("reason").getAsString() : "";
                 String wrapped = payload.has("wrapped_key") ? payload.get("wrapped_key").getAsString() : "";
+                String lockedPreview = payload.has("locked_preview") ? payload.get("locked_preview").getAsString() : "";
                 String fileSha = payload.has("file_sha256") ? payload.get("file_sha256").getAsString() : "";
                 String examId = payload.has("exam_id") ? payload.get("exam_id").getAsString() : currentExamId;
                 int dur = payload.has("duration_minutes") ? payload.get("duration_minutes").getAsInt() : 60;
@@ -244,7 +281,11 @@ public class NetworkClient {
                 if (payload.has("server_time_ms")) {
                     timerService.syncServerTime(payload.get("server_time_ms").getAsLong());
                 }
-                listener.onKeyResponse(allowed, reason, wrapped, fileSha, examId, dur, unlockMs);
+                if (!allowed && stagedLocked) {
+                    listener.onKeyStaged(lockedPreview, reason, unlockMs);
+                } else {
+                    listener.onKeyResponse(allowed, reason, wrapped, fileSha, examId, dur, unlockMs);
+                }
             }
             case "DESTROY" -> {
                 String reason = payload.has("reason") ? payload.get("reason").getAsString() : "Paper revoked by Admin";
@@ -313,12 +354,21 @@ public class NetworkClient {
     }
 
     public void sendPrecheckStatus(boolean passed, java.util.List<String> issues) {
+        sendPrecheckStatus(passed, issues, java.util.List.of());
+    }
+
+    public void sendPrecheckStatus(boolean passed, java.util.List<String> issues, java.util.List<String> warnings) {
         if (!running) return;
         JsonObject p = new JsonObject();
         p.addProperty("passed", passed);
         com.google.gson.JsonArray arr = new com.google.gson.JsonArray();
         for (String s : issues) arr.add(s);
         p.add("issues", arr);
+        if (warnings != null && !warnings.isEmpty()) {
+            com.google.gson.JsonArray wArr = new com.google.gson.JsonArray();
+            for (String w : warnings) wArr.add(w);
+            p.add("warnings", wArr);
+        }
         sendEnvelope("PRECHECK_STATUS", p, currentExamId, true);
     }
 
@@ -402,11 +452,18 @@ public class NetworkClient {
         env.addProperty("hmac", hmac);
 
         String line = GSON.toJson(env);
+        boolean writeFailed = false;
         synchronized (sendLock) {
             if (writer != null) {
                 writer.println(line);
                 writer.flush();
+                writeFailed = writer.checkError();
             }
+        }
+        if (writeFailed && !intentionalClose && running && sign) {
+            tamperGuard.wipeTrackedPackage();
+            running = false;
+            listener.onConnectionLost("Disconnected from Admin laptop while sending " + type + ".");
         }
     }
 }
