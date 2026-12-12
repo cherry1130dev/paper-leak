@@ -1,5 +1,6 @@
 {
-  "server_host": "0.0.0.0",
+  "mode": "LOCAL_DEMO",
+  "server_host": "127.0.0.1",
   "server_port": 5050,
   "pow_difficulty": 3,
   "max_wrong_attempts": 3,
@@ -11,6 +12,16 @@
   "precheck_interval_ms": 2000,
   "chain_file": "data/chain.json",
   "profiles_file": "data/profiles.json",
+  "nodes_file": "data/nodes.json",
   "admin_auth_file": "data/admin_auth.json",
-  "packages_dir": "data/packages"
+  "packages_dir": "data/packages",
+  "kiosk_fullscreen": false,
+  "camera_mode": "SHARED",
+  "show_preview": true,
+  "demo_controls": true,
+  "phone_confidence": 0.50,
+  "phone_consecutive_frames": 3,
+  "no_person_seconds": 10,
+  "multi_person_seconds": 3,
+  "fps": 5
 }

@@ -51,6 +51,7 @@ public class PrecheckService {
         boolean canConnectTcp(String host, int port, int timeoutMs);
         boolean canResolveDns(String hostname);
         List<AdapterInfo> listUpAdapters();
+        default boolean isCameraAvailable() { return true; }
     }
 
     public record AdapterInfo(String name, String displayName) {}
@@ -95,6 +96,11 @@ public class PrecheckService {
             } catch (Exception e) {
                 return false;
             }
+        }
+
+        @Override
+        public boolean isCameraAvailable() {
+            return canConnectTcp("127.0.0.1", 5051, 500);
         }
 
         @Override
@@ -173,6 +179,10 @@ public class PrecheckService {
     public CheckResult runSingleCheck() {
         List<String> issues = new ArrayList<>();
         List<CheckItem> items = new ArrayList<>();
+        if ("LOCAL_DEMO".equalsIgnoreCase(config.mode)) {
+            checkLocalCamera(issues, items);
+            return new CheckResult(issues.isEmpty(), List.copyOf(issues), List.copyOf(items));
+        }
         checkCameras(issues, items);
         checkKeyboards(issues, items);
         checkNetworkAndInternet(issues, items);
@@ -180,12 +190,13 @@ public class PrecheckService {
     }
 
     public CheckItem checkAdminServer(String host, int port) {
+        boolean local = "LOCAL_DEMO".equalsIgnoreCase(config.mode);
         if (host == null || host.isBlank() || port <= 0 || port > 65535) {
             return new CheckItem(
                     "ADMIN_SERVER",
-                    "Admin Hotspot Server",
+                    local ? "Local Demo Server" : "Admin Hotspot Server",
                     false,
-                    "Invalid Admin IP or TCP port (" + host + ":" + port + ")."
+                    "Invalid Admin host or TCP port (" + host + ":" + port + ")."
             );
         }
         int timeout = Math.max(500, config.internetProbeTimeoutMs);
@@ -193,18 +204,30 @@ public class PrecheckService {
         if (reachable) {
             return new CheckItem(
                     "ADMIN_SERVER",
-                    "Admin Hotspot Server (" + host.trim() + ":" + port + ")",
+                    (local ? "Local Demo Server (" : "Admin Hotspot Server (") + host.trim() + ":" + port + ")",
                     true,
-                    "Admin TCP server is reachable."
+                    local ? "Admin TCP server is reachable on localhost." : "Admin TCP server is reachable."
             );
         }
         return new CheckItem(
                 "ADMIN_SERVER",
-                "Admin Hotspot Server (" + host.trim() + ":" + port + ")",
+                (local ? "Local Demo Server (" : "Admin Hotspot Server (") + host.trim() + ":" + port + ")",
                 false,
-                "Cannot reach Admin TCP server at " + host.trim() + ":" + port
-                        + ". Start Admin app, verify Wi-Fi hotspot IP, and allow port " + port + " in Admin firewall."
+                local
+                        ? "Cannot reach local Admin server at " + host.trim() + ":" + port + ". Start the demo launcher."
+                        : "Cannot reach Admin TCP server at " + host.trim() + ":" + port
+                                + ". Start Admin app, verify Wi-Fi hotspot IP, and allow port " + port + " in Admin firewall."
         );
+    }
+
+    void checkLocalCamera(List<String> issues, List<CheckItem> items) {
+        if (probe.isCameraAvailable()) {
+            items.add(new CheckItem("HARDWARE", "CameraHub", true, "CameraHub is reachable on localhost."));
+        } else {
+            String detail = "CameraHub is not reachable on 127.0.0.1:5051. Start camera_hub.py.";
+            issues.add("[Camera] " + detail);
+            items.add(new CheckItem("HARDWARE", "CameraHub", false, detail));
+        }
     }
 
     void checkCameras(List<String> issues, List<CheckItem> items) {

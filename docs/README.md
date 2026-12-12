@@ -2,6 +2,45 @@
 
 Offline two-laptop desktop system (**Admin Device**: Python 3 + Tkinter + local PoW Blockchain; **Student Device**: Java 17 + Swing + Apache PDFBox + Gson) communicating over authenticated, encrypted TCP sockets (`port 5050`) on a local Wi-Fi hotspot with **no internet**.
 
+## Local Demo Mode (single laptop)
+
+`admin_python/config.json` defaults to `"mode": "LOCAL_DEMO"`. In this mode, Admin
+binds to `127.0.0.1:5050`, both student windows connect to localhost, and no
+firewall rule, Wi-Fi hotspot, or external device is required.
+
+### Exact steps
+1. Install Python dependencies:
+   ```powershell
+   pip install -r admin_python/requirements.txt
+   ```
+2. Build/update the student JAR once (Maven may be used while connected for
+   dependencies, but runtime remains offline):
+   ```powershell
+   cd student_java
+   mvn package
+   cd ..
+   ```
+3. From the project root, run:
+   ```powershell
+   python launcher.py
+   ```
+   The launcher starts the Admin GUI, the localhost CameraHub (`127.0.0.1:5051`),
+   and two student windows:
+   - `STU001` on `CTR-01` at `0,0`
+   - `STU002` on `CTR-02` at `960,0`
+4. Create/login to the Admin account, then use the demo controls. Student PINs
+   are pre-filled only in demo mode (`123456`); the two student windows still
+   require their login action.
+5. In either student window, click **Simulate Phone Detected** to exercise the
+   immediate violation, auto-submit, wipe, and Admin alert flow.
+
+The CameraHub opens the physical camera once and shares the feed with both
+student windows. `camera_mode` is `"SHARED"` in local demo mode. The optional
+YOLO weights are `admin_python/models/yolov8n.pt`; download them once while
+online, then run offline. If YOLO is unavailable, place MobileNet-SSD
+`MobileNetSSD_deploy.prototxt` and `MobileNetSSD_deploy.caffemodel` in the same
+models directory.
+
 ---
 
 ## 1. Prerequisites
@@ -9,6 +48,7 @@ Offline two-laptop desktop system (**Admin Device**: Python 3 + Tkinter + local 
   - Python 3.11+ (tested on Python 3.15.2) with Tkinter
   - Python packages: `pip install -r admin_python/requirements.txt` (`cryptography`, `pytest`)
   - *(Optional)* LibreOffice (`soffice`) if uploading `.doc`/`.docx` instead of `.pdf`
+  - PDF repair uses PyMuPDF (`pip install -r admin_python/requirements.txt`)
 - **Student Laptop**:
   - JDK 17+ (tested on OpenJDK 21.0.13 compiling with `--release 17`)
   - Apache Maven 3.9+ (needed only during build to fetch `org.apache.pdfbox:pdfbox` and `com.google.code.gson:gson` into `.m2`; runtime runs 100% offline!)
@@ -67,7 +107,8 @@ python admin_python/main.py
    - Browse and select a `.pdf` (or `.doc`/`.docx` if LibreOffice is installed).
    - Set **Exam ID**, **Unlock Date/Time** (use **+2 min from now** for quick testing), and **Duration (minutes)**.
    - Select authorized student nodes and click **Encrypt Paper & Schedule Exam**.
-   - Confirm secure deletion of the original plaintext paper when prompted.
+   - The original PDF remains on disk. The Admin **5. Question Paper (Encrypted)** tab
+     shows the source path, encrypted package path, and SHA-256 hashes.
    - Note/copy the grouped Base32 Exam Key (`XXXX-XXXX-...`) — it stays hidden on Admin until unlock time.
 4. Confirm the top bar shows `Server: LISTENING (:5050)` and your local hotspot IP (e.g. `192.168.137.1`).
 
@@ -123,3 +164,11 @@ python docs/demo_e2e.py --unlock-seconds 4
 3. **OS-level shortcut blocking in pure Java Swing**: Swing `KeyEventDispatcher` blocks in-app `ALT+F4`, `CTRL+C/P/S`, and `PrintScreen` best-effort, but Windows kernel-reserved sequences (`CTRL+ALT+DEL`, `WIN+L`, and OS-global `ALT+TAB` or hardware Snipping Tool hooks) cannot be suppressed completely without a native Windows Credential Provider / Kiosk Shell (`Assigned Access`) or kernel filter driver.
 4. **Screen capture / HDMI splitter hardware**: An external hardware HDMI capture card connected inline on the display cable is invisible to Java unless detected via OS display topology policies.
 5. **PIN storage for PBKDF2 challenge-response**: Because the protocol uses a fresh random server challenge (`PBKDF2(PIN, challenge)`), `profiles.json` on the Admin machine retains the 6-digit student enrollment PIN so the Admin server can derive the matching session key; the Admin machine itself must therefore remain physically secured and encrypted (e.g., BitLocker).
+6. **Camera detection limits**: YOLO can miss a covered or partially visible
+   phone, a phone below the camera angle, or a phone in poor lighting. False
+   positives are possible. Tune `phone_confidence`,
+   `phone_consecutive_frames`, `no_person_seconds`, and
+   `multi_person_seconds` in `admin_python/config.json`.
+7. **Malformed source PDFs**: Admin re-saves every selected PDF with PyMuPDF
+   before encryption. If a PDF cannot be opened or repaired, export it again
+   from the authoring application and re-upload it.

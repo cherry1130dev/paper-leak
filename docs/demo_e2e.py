@@ -48,6 +48,7 @@ from crypto_utils import (
     verify_message_hmac,
 )
 from profiles import ExamSession, ProfileStore, StudentProfile
+from nodes import ALERT, NodeRegistry
 from server import AdminTCPServer, now_ms
 
 
@@ -170,6 +171,157 @@ def run_demo(unlock_seconds: int, port: int, server_only: bool) -> int:
                 time.sleep(1)
         except KeyboardInterrupt:
             server.stop()
+
+
+class LocalDemoStudent:
+    def __init__(self, port: int, student_id: str, node_id: str, pin: str) -> None:
+            self.port = port
+            self.student_id = student_id
+            self.node_id = node_id
+            self.pin = pin
+            self.session_key: bytes | None = None
+            self.exam_id = ""
+            self.offset_ms = 0
+            self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            self.reader = self.sock.makefile("r", encoding="utf-8")
+
+    def send(self, msg_type: str, payload: dict, sign: bool = True) -> None:
+            ts = now_ms() + self.offset_ms
+            nonce = generate_nonce_hex(16)
+            hmac = ""
+            if sign:
+                assert self.session_key is not None
+                hmac = compute_message_hmac(
+                    self.session_key,
+                    msg_type,
+                    self.student_id,
+                    self.exam_id,
+                    nonce,
+                    ts,
+                    payload,
+                )
+            envelope = {
+                "type": msg_type,
+                "student_id": self.student_id,
+                "exam_id": self.exam_id,
+                "nonce": nonce,
+                "timestamp": ts,
+                "payload": payload,
+                "hmac": hmac,
+            }
+            self.sock.sendall((json.dumps(envelope, separators=(",", ":")) + "\n").encode("utf-8"))
+
+    def recv(self) -> dict:
+            msg = json.loads(self.reader.readline())
+            if self.session_key is not None and msg["type"] not in {"CHALLENGE", "ERROR"}:
+                assert verify_message_hmac(self.session_key, msg)
+            return msg
+
+    def authenticate(self) -> None:
+            self.send("HELLO", {"node_id": self.node_id}, sign=False)
+            challenge = self.recv()
+            payload = challenge["payload"]
+            self.offset_ms = int(payload["server_time_ms"]) - now_ms()
+            self.session_key = derive_session_key(
+                self.pin,
+                self.student_id,
+                payload["challenge"],
+                iterations=int(payload["kdf_iterations"]),
+            )
+            self.send(
+                "AUTH",
+                {"challenge": payload["challenge"], "node_id": self.node_id, "crash_leftover": False},
+            )
+            auth = self.recv()
+            assert auth["type"] == "AUTH_OK"
+            self.exam_id = auth["payload"]["exam"]["exam_id"]
+            self.send("PRECHECK_STATUS", {"passed": True, "issues": []})
+
+    def close(self) -> None:
+            self.sock.close()
+
+
+def run_local_demo() -> int:
+    demo_dir = ROOT_DIR / "docs" / "demo_run_data"
+    if demo_dir.exists():
+            shutil.rmtree(demo_dir)
+    demo_dir.mkdir(parents=True)
+    pdf_bytes = build_minimal_pdf("LOCAL DEMO", ["Single-laptop exam center demo"])
+    enc = encrypt_paper_bytes(pdf_bytes)
+    pkg_path = demo_dir / "local.enc"
+    pkg_path.write_bytes(enc["package"])
+
+    bc = Blockchain(demo_dir / "chain.json", difficulty=2)
+    profiles = ProfileStore(demo_dir / "profiles.json")
+    profiles.add_profile(StudentProfile("STU001", "Demo One", "CTR-01", "123456"))
+    profiles.add_profile(StudentProfile("STU002", "Demo Two", "CTR-02", "123456"))
+    nodes = NodeRegistry(demo_dir / "nodes.json", bc, profiles)
+    engine = ContractEngine(bc, profiles)
+    unlock_ms = now_ms() + 30_000
+    exam = ExamSession(
+            exam_id="LOCAL-DEMO",
+            unlock_timestamp_ms=unlock_ms,
+            duration_minutes=60,
+            authorized_student_ids=["STU001", "STU002"],
+            authorized_center_ids=["CTR-01", "CTR-02"],
+            file_sha256=enc["file_sha256"],
+            ciphertext_sha256=enc["ciphertext_sha256"],
+            package_sha256=enc["package_sha256"],
+            package_path=str(pkg_path),
+            package_size=len(enc["package"]),
+            exam_key=enc["key"],
+    )
+    server = AdminTCPServer(
+            "127.0.0.1",
+            0,
+            bc,
+            profiles,
+            engine,
+            node_registry=nodes,
+    )
+    port = server.start()
+    server.set_exam(exam)
+    server.simulate_dummy_nodes()
+    students = [
+            LocalDemoStudent(port, "STU001", "CTR-01", "123456"),
+            LocalDemoStudent(port, "STU002", "CTR-02", "123456"),
+    ]
+    try:
+            for student in students:
+                student.authenticate()
+            print("[local-demo] Waiting 30 seconds for unlock...")
+            while now_ms() < unlock_ms:
+                time.sleep(0.2)
+            for student in students:
+                student.send("KEY_REQUEST", {})
+                response = student.recv()
+                assert response["payload"]["allowed"] is True
+            students[1].send(
+                "VIOLATION",
+                {
+                    "type": "PHONE_DETECTED",
+                    "student_id": "STU002",
+                    "node_id": "CTR-02",
+                    "exam_id": exam.exam_id,
+                    "confidence": 0.95,
+                    "evidence_sha256": "d" * 64,
+                    "ts": now_ms(),
+                },
+            )
+            time.sleep(0.3)
+            assert profiles.get_live_state("STU002").status == "TERMINATED - PHONE"
+            assert nodes.snapshot()[1].status == ALERT
+            assert profiles.get_live_state("STU001").status != "TERMINATED - PHONE"
+            event_types = [block.event_type for block in bc.get_blocks()]
+            assert {"PHONE_DETECTED", "EXAM_AUTO_SUBMITTED"} <= set(event_types)
+            ok, _ = bc.verify_chain()
+            assert ok
+            print("[local-demo] Assertions passed.")
+            return 0
+    finally:
+            for student in students:
+                student.close()
+            server.stop()
             return 0
 
     sock = socket.create_connection(("127.0.0.1", bound_port), timeout=5.0)
@@ -265,7 +417,10 @@ def main() -> int:
     parser.add_argument("--unlock-seconds", type=int, default=120, help="Seconds ahead to schedule unlock (default: 120)")
     parser.add_argument("--port", type=int, default=5050, help="TCP server port (0 for random ephemeral port)")
     parser.add_argument("--server-only", action="store_true", help="Run only Admin server for testing with Java GUI")
+    parser.add_argument("--local-demo", action="store_true", help="Run the single-laptop 30-second demo")
     args = parser.parse_args()
+    if args.local_demo:
+        return run_local_demo()
     return run_demo(args.unlock_seconds, args.port, args.server_only)
 
 

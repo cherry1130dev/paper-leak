@@ -7,7 +7,13 @@ from dataclasses import dataclass
 from typing import Literal
 
 from blockchain import Blockchain
-from profiles import ExamSession, ProfileStore, STATUS_LOCKED_OUT, STATUS_TAMPERED
+from profiles import (
+    ExamSession,
+    ProfileStore,
+    STATUS_LOCKED_OUT,
+    STATUS_TAMPERED,
+    STATUS_TERMINATED_PHONE,
+)
 
 ReleaseAction = Literal["DATA_RELEASE", "KEY_RELEASE"]
 
@@ -94,6 +100,14 @@ class ContractEngine:
                 f"Student '{student_id}' is not authorized for exam '{exam.exam_id}'.",
             )
 
+        # Rule (f): violation policy — phone detection permanently blocks key re-release
+        if live.status == STATUS_TERMINATED_PHONE:
+            return deny(
+                "UNAUTHORIZED_BLOCKED",
+                "rule_f_violation_policy",
+                f"Student '{student_id}' was terminated for phone detection.",
+            )
+
         # Rule (e): not already destroyed / locked out / tampered
         assert live is not None
         if live.destroyed or live.locked_out or live.status in {STATUS_LOCKED_OUT, STATUS_TAMPERED}:
@@ -148,5 +162,51 @@ class ContractEngine:
             allowed=True,
             event_type=allow_event,
             reason=allow_reason,
+            rule_failed=None,
+        )
+
+    def apply_phone_violation(
+        self,
+        student_id: str,
+        exam_id: str,
+        node_id: str,
+        confidence: float,
+        evidence_sha256: str,
+    ) -> ContractDecision:
+        """Apply rule #6 and persist the immutable violation trail."""
+        profile = self.profiles.get_profile(student_id)
+        if profile is None:
+            return ContractDecision(
+                allowed=False,
+                event_type="UNAUTHORIZED_BLOCKED",
+                reason="Unknown student.",
+                rule_failed="rule_f_violation_policy",
+            )
+
+        self.profiles.update_live_state(
+            student_id,
+            status=STATUS_TERMINATED_PHONE,
+            destroyed=True,
+        )
+        common = {
+            "student_id": student_id,
+            "exam_id": exam_id,
+            "node_id": node_id,
+            "confidence": confidence,
+            "evidence_sha256": evidence_sha256,
+        }
+        self.blockchain.add_event("PHONE_DETECTED", common)
+        self.blockchain.add_event(
+            "EXAM_AUTO_SUBMITTED",
+            {**common, "reason": "AUTO_SUBMITTED_PHONE_DETECTED"},
+        )
+        self.blockchain.add_event(
+            "PAPER_DESTROYED",
+            {**common, "reason": "VIOLATION_POLICY: key re-release blocked"},
+        )
+        return ContractDecision(
+            allowed=True,
+            event_type="PHONE_DETECTED",
+            reason="VIOLATION_POLICY applied.",
             rule_failed=None,
         )

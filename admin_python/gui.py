@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -30,10 +31,39 @@ from profiles import (
     STATUS_PAPER_RECEIVED,
     STATUS_PRECHECK_PASSED,
     STATUS_TAMPERED,
+    STATUS_TERMINATED_PHONE,
+    STATUS_COMPLETED,
     STATUS_UNLOCKED,
     StudentProfile,
 )
+from nodes import ALERT, NodeRegistry
 from server import AdminTCPServer, now_ms
+
+
+def repair_pdf_bytes(pdf_bytes: bytes) -> bytes:
+    """Open and re-save a PDF to remove malformed cross-reference/page-tree data."""
+    try:
+        import pymupdf
+    except ImportError as exc:
+        raise RuntimeError("PyMuPDF is not installed. Run pip install -r admin_python/requirements.txt.") from exc
+
+    document = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        if document.page_count < 1:
+            raise RuntimeError("The selected PDF contains no pages.")
+        repaired = pymupdf.open()
+        try:
+            repaired.insert_pdf(document)
+            output = repaired.tobytes(
+                garbage=4,
+                deflate=True,
+                clean=True,
+            )
+        finally:
+            repaired.close()
+        return output
+    finally:
+        document.close()
 
 
 def find_libreoffice_binary() -> str | None:
@@ -160,6 +190,11 @@ class AdminAppGUI:
         self.blockchain = blockchain
         self.profiles = profiles
         self.auth_store = auth_store
+        self.node_registry = NodeRegistry(
+            base_dir / str(config.get("nodes_file", "data/nodes.json")),
+            blockchain,
+            profiles,
+        )
 
         self.contract_engine = ContractEngine(self.blockchain, self.profiles)
         self.server = AdminTCPServer(
@@ -174,14 +209,17 @@ class AdminAppGUI:
             allow_internal_camera=bool(config.get("ALLOW_INTERNAL_CAMERA", True)),
             max_wrong_attempts=int(config.get("max_wrong_attempts", 3)),
             on_update=self._request_ui_refresh,
+            node_registry=self.node_registry,
         )
 
         self._ui_dirty = threading.Event()
         self._current_exam_key_b32: str = ""
         self._key_revealed = False
         self._selected_paper_path: Path | None = None
+        self._encrypted_paper_info: dict[str, str] = {}
         self._last_timeout_logged_exam_id: str | None = None
         self._chain_valid_map: dict[int, bool] = {}
+        self._alert_popup_shown: set[str] = set()
 
         self.root.title("Exam Controller Admin — Blockchain Paper Security")
         self.root.geometry("1280x840")
@@ -300,7 +338,11 @@ class AdminAppGUI:
         top_bar = tk.Frame(self.root, bg="#0f2942", padx=16, pady=10)
         top_bar.pack(fill="x")
 
-        ips = ", ".join(get_local_ipv4_addresses())
+        ips = (
+            "127.0.0.1"
+            if str(self.config.get("mode", "LOCAL_DEMO")).upper() == "LOCAL_DEMO"
+            else ", ".join(get_local_ipv4_addresses())
+        )
         self.lbl_server_info = tk.Label(
             top_bar,
             text=f"Exam Controller ({self._logged_in_user})   |   Admin IP(s): {ips}   |   TCP Port: {self.server.port}",
@@ -340,14 +382,20 @@ class AdminAppGUI:
         self.tab_exam = ttk.Frame(notebook, padding=12)
         self.tab_students = ttk.Frame(notebook, padding=12)
         self.tab_chain = ttk.Frame(notebook, padding=12)
+        self.tab_nodes = ttk.Frame(notebook, padding=12)
+        self.tab_paper = ttk.Frame(notebook, padding=12)
 
         notebook.add(self.tab_exam, text="1. Paper, Key & Distribution")
         notebook.add(self.tab_students, text="2. Student Profiles & Live Status")
         notebook.add(self.tab_chain, text="3. Blockchain Audit Viewer")
+        notebook.add(self.tab_nodes, text="4. Exam Center Nodes (Live)")
+        notebook.add(self.tab_paper, text="5. Question Paper (Encrypted)")
 
         self._build_exam_tab()
         self._build_students_tab()
         self._build_chain_tab()
+        self._build_nodes_tab()
+        self._build_paper_tab()
 
         self._start_server_safe()
         self._refresh_all_views()
@@ -484,7 +532,18 @@ class AdminAppGUI:
             side="right"
         )
 
-        cols = ("student_id", "name", "center_id", "pin", "allowed", "status", "delivery", "wrong_attempts", "ip")
+        cols = (
+            "student_id",
+            "name",
+            "center_id",
+            "pin",
+            "allowed",
+            "status",
+            "camera",
+            "delivery",
+            "wrong_attempts",
+            "ip",
+        )
         self.tree_students = ttk.Treeview(self.tab_students, columns=cols, show="headings")
         headers = [
             ("student_id", "Student ID", 100),
@@ -493,6 +552,7 @@ class AdminAppGUI:
             ("pin", "PIN", 75),
             ("allowed", "Allowed", 70),
             ("status", "Live Status", 130),
+            ("camera", "Camera", 110),
             ("delivery", "Delivery", 190),
             ("wrong_attempts", "Wrong Keys", 85),
             ("ip", "Remote Addr", 130),
@@ -533,6 +593,119 @@ class AdminAppGUI:
         )
         self.txt_block_detail.pack(fill="x")
 
+    def _build_paper_tab(self) -> None:
+        status = ttk.LabelFrame(self.tab_paper, text="Question Paper Encrypted", padding=16)
+        status.pack(fill="x", pady=(0, 12))
+        self.lbl_paper_status = ttk.Label(
+            status,
+            text="No encrypted question paper is currently scheduled.",
+            style="StatusWarn.TLabel",
+        )
+        self.lbl_paper_status.pack(anchor="w")
+
+        details = ttk.LabelFrame(self.tab_paper, text="Encrypted Paper Details", padding=16)
+        details.pack(fill="both", expand=True)
+        self.var_encrypted_exam_id = tk.StringVar(value="-")
+        self.var_original_paper = tk.StringVar(value="-")
+        self.var_encrypted_package = tk.StringVar(value="-")
+        self.var_original_sha = tk.StringVar(value="-")
+        self.var_ciphertext_sha = tk.StringVar(value="-")
+        self.var_package_sha = tk.StringVar(value="-")
+        self.var_source_retained = tk.StringVar(value="Original PDF retained: No")
+
+        rows = [
+            ("Exam ID", self.var_encrypted_exam_id),
+            ("Original PDF", self.var_original_paper),
+            ("Encrypted Package", self.var_encrypted_package),
+            ("Original SHA-256", self.var_original_sha),
+            ("Ciphertext SHA-256", self.var_ciphertext_sha),
+            ("Package SHA-256", self.var_package_sha),
+            ("Retention", self.var_source_retained),
+        ]
+        for row, (label, variable) in enumerate(rows):
+            ttk.Label(details, text=label + ":", font=("Segoe UI", 9, "bold")).grid(
+                row=row,
+                column=0,
+                sticky="nw",
+                pady=7,
+            )
+            ttk.Label(details, textvariable=variable, wraplength=850).grid(
+                row=row,
+                column=1,
+                sticky="w",
+                padx=(12, 0),
+                pady=7,
+            )
+
+        buttons = ttk.Frame(self.tab_paper)
+        buttons.pack(fill="x", pady=(10, 0))
+        ttk.Button(buttons, text="Open Original PDF", command=self._open_original_paper).pack(side="left")
+
+    def _open_original_paper(self) -> None:
+        path = self._encrypted_paper_info.get("original_pdf")
+        if not path:
+            messagebox.showinfo("Original PDF", "No original PDF is currently retained.")
+            return
+        source = Path(path)
+        if not source.exists():
+            messagebox.showerror("Original PDF", f"Original PDF was not found:\n{source}")
+            return
+        if os.name == "nt":
+            os.startfile(str(source))
+        else:
+            subprocess.Popen(["xdg-open", str(source)])
+
+    def _build_nodes_tab(self) -> None:
+        summary = ttk.Frame(self.tab_nodes)
+        summary.pack(fill="x", pady=(0, 8))
+        self.lbl_node_summary = ttk.Label(summary, text="Nodes: 0  |  Online: 0  |  Students: 0  |  Alerts: 0")
+        self.lbl_node_summary.pack(side="left")
+        ttk.Button(
+            summary,
+            text="Simulate Dummy Nodes",
+            style="Accent.TButton",
+            command=self._simulate_dummy_nodes,
+        ).pack(side="right")
+
+        cols = ("node_id", "name", "status", "students", "last_event", "time")
+        self.tree_nodes = ttk.Treeview(self.tab_nodes, columns=cols, show="tree headings", height=10)
+        self.tree_nodes.heading("#0", text="Exam Center Hierarchy")
+        for col, title, width in [
+            ("node_id", "Node ID", 110),
+            ("name", "Name", 240),
+            ("status", "Status", 130),
+            ("students", "Students Logged In", 150),
+            ("last_event", "Last Event", 180),
+            ("time", "Time", 190),
+        ]:
+            self.tree_nodes.heading(col, text=title)
+            self.tree_nodes.column(col, width=width)
+        self.tree_nodes.tag_configure("offline", background="#f1f5f9", foreground="#64748b")
+        self.tree_nodes.tag_configure("online", background="#f0fdf4", foreground="#166534")
+        self.tree_nodes.tag_configure("running", background="#eff6ff", foreground="#1d4ed8")
+        self.tree_nodes.tag_configure("alert", background="#fef2f2", foreground="#991b1b")
+        self.tree_nodes.pack(fill="x")
+
+        alert_bar = ttk.Frame(self.tab_nodes)
+        alert_bar.pack(fill="x", pady=(8, 4))
+        ttk.Label(alert_bar, text="Alerts", font=("Segoe UI", 10, "bold")).pack(side="left")
+        ttk.Button(alert_bar, text="Clear Selected Alert", command=self._clear_selected_alert).pack(side="right")
+        self.tree_alerts = ttk.Treeview(
+            self.tab_nodes,
+            columns=("node_id", "student_id", "status", "time"),
+            show="headings",
+            height=5,
+        )
+        for col, title, width in [
+            ("node_id", "Node", 120),
+            ("student_id", "Student", 130),
+            ("status", "Status", 180),
+            ("time", "Time", 190),
+        ]:
+            self.tree_alerts.heading(col, text=title)
+            self.tree_alerts.column(col, width=width)
+        self.tree_alerts.pack(fill="both", expand=True)
+
     def _apply_tree_tags(self, tree: ttk.Treeview) -> None:
         tree.tag_configure("ok", background="#f0fdf4", foreground="#166534")
         tree.tag_configure("active", background="#eff6ff", foreground="#1d4ed8")
@@ -546,13 +719,19 @@ class AdminAppGUI:
             return "active"
         if status in {STATUS_TAMPERED, STATUS_LOCKED_OUT}:
             return "bad"
+        if status == STATUS_COMPLETED:
+            return "ok"
         if status == STATUS_OFFLINE:
             return "offline"
         return ""
 
     # ---- Actions ----
     def _copy_admin_ip(self) -> None:
-        ips = get_local_ipv4_addresses()
+        ips = (
+            ["127.0.0.1"]
+            if str(self.config.get("mode", "LOCAL_DEMO")).upper() == "LOCAL_DEMO"
+            else get_local_ipv4_addresses()
+        )
         self.root.clipboard_clear()
         self.root.clipboard_append(ips[0])
         self.root.update()
@@ -638,6 +817,14 @@ class AdminAppGUI:
         try:
             pdf_path, is_temp_pdf = self._convert_doc_if_needed(self._selected_paper_path)
             plaintext = pdf_path.read_bytes()
+            if pdf_path.suffix.lower() == ".pdf":
+                try:
+                    plaintext = repair_pdf_bytes(plaintext)
+                except Exception as exc:
+                    raise RuntimeError(
+                        "The selected PDF cannot be repaired or opened. "
+                        "Export it again from Word/LibreOffice as a new PDF and retry."
+                    ) from exc
         except Exception as exc:
             messagebox.showerror("Paper Load / Conversion Error", str(exc))
             return
@@ -693,23 +880,20 @@ class AdminAppGUI:
         self.server.set_exam(exam)
         self._last_timeout_logged_exam_id = None
 
+        self._encrypted_paper_info = {
+            "exam_id": exam_id,
+            "original_pdf": str(self._selected_paper_path),
+            "encrypted_package": str(pkg_path),
+            "original_sha256": enc["file_sha256"],
+            "ciphertext_sha256": enc["ciphertext_sha256"],
+            "package_sha256": enc["package_sha256"],
+        }
+        self.var_paper_file.set(f"Original PDF retained: {self._selected_paper_path}")
+        self._refresh_paper_tab()
+
         if is_temp_pdf:
             secure_delete_file(pdf_path)
             shutil.rmtree(pdf_path.parent, ignore_errors=True)
-
-        confirm_delete = messagebox.askyesno(
-            "Securely Delete Original Paper?",
-            f"Encrypted package saved ({pkg_path.name}, {len(enc['package'])} bytes).\n\n"
-            f"Do you confirm securely overwriting and deleting the original plaintext paper?\n"
-            f"{self._selected_paper_path}",
-        )
-        if confirm_delete:
-            try:
-                secure_delete_file(self._selected_paper_path)
-                self._selected_paper_path = None
-                self.var_paper_file.set("(Original plaintext securely deleted)")
-            except Exception as exc:
-                messagebox.showwarning("Delete Warning", f"Could not delete original file: {exc}")
 
         self._refresh_all_views()
 
@@ -859,7 +1043,11 @@ class AdminAppGUI:
     def _start_server_safe(self) -> None:
         try:
             port = self.server.start()
-            ips = ", ".join(get_local_ipv4_addresses())
+            ips = (
+                "127.0.0.1"
+                if str(self.config.get("mode", "LOCAL_DEMO")).upper() == "LOCAL_DEMO"
+                else ", ".join(get_local_ipv4_addresses())
+            )
             self.lbl_server_info.configure(
                 text=f"Exam Controller ({self._logged_in_user})   |   Admin IP(s): {ips}   |   TCP Port: {port}"
             )
@@ -926,9 +1114,25 @@ class AdminAppGUI:
                 )
                 self._refresh_chain_view()
 
+    def _refresh_paper_tab(self) -> None:
+        info = self._encrypted_paper_info
+        if not info:
+            return
+        self.lbl_paper_status.configure(
+            text="Question Paper Encrypted — original PDF retained",
+            style="StatusOK.TLabel",
+        )
+        self.var_encrypted_exam_id.set(info["exam_id"])
+        self.var_original_paper.set(info["original_pdf"])
+        self.var_encrypted_package.set(info["encrypted_package"])
+        self.var_original_sha.set(info["original_sha256"])
+        self.var_ciphertext_sha.set(info["ciphertext_sha256"])
+        self.var_package_sha.set(info["package_sha256"])
+        self.var_source_retained.set("Original PDF retained: Yes")
+
     def _refresh_all_views(self) -> None:
         snapshot = self.profiles.snapshot()
-
+        self._refresh_paper_tab()
         prev_selected = {self.list_auth_students.get(i).split(" | ")[0] for i in self.list_auth_students.curselection()}
         self.list_auth_students.delete(0, "end")
         for idx, (prof, _) in enumerate(snapshot):
@@ -957,6 +1161,9 @@ class AdminAppGUI:
                     prof.enrollment_pin,
                     "Yes" if prof.allowed else "No",
                     live.status,
+                    "ALIVE"
+                    if live.camera_last_seen_ms > 0 and now_ms() - live.camera_last_seen_ms <= 15_000
+                    else "NO HEARTBEAT",
                     live.delivery_status,
                     live.wrong_attempts,
                     live.remote_addr or "-",
@@ -965,6 +1172,131 @@ class AdminAppGUI:
             )
 
         self._refresh_chain_view()
+        self._refresh_nodes_view()
+
+    def _refresh_nodes_view(self) -> None:
+        nodes = self.node_registry.snapshot()
+        counts = self.node_registry.counts()
+        self.lbl_node_summary.configure(
+            text=(
+                f"Nodes: {counts['total_nodes']}  |  Online: {counts['online_nodes']}  |  "
+                f"Students: {counts['total_students']}  |  Alerts: {counts['active_alerts']}"
+            )
+        )
+        for item in self.tree_nodes.get_children():
+            self.tree_nodes.delete(item)
+        self.tree_nodes.insert(
+            "",
+            "end",
+            iid="MAIN-ADMIN",
+            text="MAIN-ADMIN",
+            values=("MAIN-ADMIN", "Main Exam Center", "ONLINE", "", "ROOT", ""),
+            tags=("running",),
+        )
+        for node in nodes:
+            tag = {
+                "OFFLINE": "offline",
+                "ONLINE": "online",
+                "EXAM_RUNNING": "running",
+                "ALERT": "alert",
+            }.get(node.status, "offline")
+            node_iid = f"node-{node.node_id}"
+            self.tree_nodes.insert(
+                "MAIN-ADMIN",
+                "end",
+                iid=node_iid,
+                text=node.node_id,
+                values=(
+                    node.node_id,
+                    node.name,
+                    node.status,
+                    len(node.students or []),
+                    node.last_event,
+                    node.last_event_time,
+                ),
+                tags=(tag,),
+            )
+            for student_id in node.students or []:
+                self.tree_nodes.insert(
+                    node_iid,
+                    "end",
+                    iid=f"student-{node.node_id}-{student_id}",
+                    text=student_id,
+                    values=(student_id, "Student", "CONNECTED", "", "LOGIN", ""),
+                )
+            if node.status == ALERT and node.node_id not in self._alert_popup_shown:
+                self._alert_popup_shown.add(node.node_id)
+                self._show_alert_popup(node.node_id, node.name)
+
+        for item in self.tree_alerts.get_children():
+            self.tree_alerts.delete(item)
+        for prof, live in self.profiles.snapshot():
+            if live.status == "TERMINATED - PHONE":
+                self.tree_alerts.insert(
+                    "",
+                    "end",
+                    values=(prof.center_id, prof.student_id, live.status, live.last_seen_ms),
+                )
+
+    def _clear_selected_alert(self) -> None:
+        selection = self.tree_nodes.selection()
+        if not selection:
+            messagebox.showinfo("Select Node", "Select a node first.")
+            return
+        selected = selection[0]
+        if selected.startswith("student-"):
+            selected = str(self.tree_nodes.parent(selected))
+        node_id = selected.removeprefix("node-")
+        self.node_registry.clear_alert(node_id)
+        self._alert_popup_shown.discard(node_id)
+        self._refresh_nodes_view()
+
+    def _show_alert_popup(self, node_id: str, node_name: str) -> None:
+        student_id = ""
+        for prof, live in self.profiles.snapshot():
+            if prof.center_id == node_id and live.status == "TERMINATED - PHONE":
+                student_id = prof.student_id
+                break
+        self.root.bell()
+        popup = tk.Toplevel(self.root)
+        popup.title("Mobile Phone Detection Alert")
+        popup.transient(self.root)
+        popup.grab_set()
+        ttk.Label(
+            popup,
+            text=(
+                f"ALERT: Mobile phone detected — Node {node_id} ({node_name}), "
+                f"Student {student_id or 'unknown'}, {datetime.now().strftime('%H:%M:%S')}"
+            ),
+            wraplength=620,
+            padding=18,
+        ).pack()
+        buttons = ttk.Frame(popup, padding=12)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="View Evidence", command=self._view_latest_evidence).pack(side="left")
+        ttk.Button(
+            buttons,
+            text="Clear Alert",
+            command=lambda: (self.node_registry.clear_alert(node_id), popup.destroy(), self._refresh_nodes_view()),
+        ).pack(side="right")
+
+    def _view_latest_evidence(self) -> None:
+        evidence_dir = self.base_dir / "data" / "evidence"
+        if not evidence_dir.exists():
+            messagebox.showinfo("Evidence", "No evidence snapshot is available.")
+            return
+        files = sorted(evidence_dir.glob("*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not files:
+            messagebox.showinfo("Evidence", "No evidence snapshot is available.")
+            return
+        path = str(files[0])
+        if os.name == "nt":
+            os.startfile(path)
+        else:
+            subprocess.Popen(["xdg-open", path])
+
+    def _simulate_dummy_nodes(self) -> None:
+        threading.Thread(target=self.server.simulate_dummy_nodes, daemon=True).start()
 
     def _refresh_chain_view(self) -> None:
         ok, results = self.blockchain.verify_chain()

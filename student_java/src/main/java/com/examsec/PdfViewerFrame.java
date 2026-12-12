@@ -26,6 +26,7 @@ import java.awt.Toolkit;
 import java.awt.datatransfer.StringSelection;
 import java.awt.event.KeyEvent;
 import java.awt.image.BufferedImage;
+import java.awt.Dimension;
 import java.io.IOException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -41,6 +42,8 @@ public class PdfViewerFrame extends JFrame {
     private final String examId;
     private final Runnable onSessionFinished;
     private final Runnable onExitProcess;
+    private final Runnable onSimulatePhoneDetected;
+    private final boolean demoControls;
 
     private PDDocument document;
     private PDFRenderer renderer;
@@ -50,6 +53,7 @@ public class PdfViewerFrame extends JFrame {
 
     private BufferedImage rawCurrentPage;
     private final JLabel pageImageLabel = new JLabel("", SwingConstants.CENTER);
+    private JScrollPane pageScrollPane;
     private final JLabel pageInfoLabel = new JLabel("Page 1 / 1");
     private final JLabel timerLabel = new JLabel("REMAINING: --:--:--");
     private final Timer watermarkRefreshTimer;
@@ -63,7 +67,7 @@ public class PdfViewerFrame extends JFrame {
             String examId,
             Runnable onSessionFinished
     ) throws IOException {
-        this(decryptedPdfBytes, studentId, studentName, examId, onSessionFinished, null);
+        this(decryptedPdfBytes, studentId, studentName, examId, onSessionFinished, null, false, null);
     }
 
     public PdfViewerFrame(
@@ -74,11 +78,35 @@ public class PdfViewerFrame extends JFrame {
             Runnable onSessionFinished,
             Runnable onExitProcess
     ) throws IOException {
+        this(
+                decryptedPdfBytes,
+                studentId,
+                studentName,
+                examId,
+                onSessionFinished,
+                onExitProcess,
+                false,
+                null
+        );
+    }
+
+    public PdfViewerFrame(
+            byte[] decryptedPdfBytes,
+            String studentId,
+            String studentName,
+            String examId,
+            Runnable onSessionFinished,
+            Runnable onExitProcess,
+            boolean demoControls,
+            Runnable onSimulatePhoneDetected
+    ) throws IOException {
         this.studentId = studentId;
         this.studentName = studentName;
         this.examId = examId;
         this.onSessionFinished = onSessionFinished;
         this.onExitProcess = onExitProcess;
+        this.demoControls = demoControls;
+        this.onSimulatePhoneDetected = onSimulatePhoneDetected;
 
         try {
             this.document = Loader.loadPDF(decryptedPdfBytes);
@@ -88,6 +116,9 @@ public class PdfViewerFrame extends JFrame {
 
         this.renderer = new PDFRenderer(this.document);
         this.totalPages = this.document.getNumberOfPages();
+        if (this.totalPages < 1) {
+            throw new IOException("The decrypted PDF contains no pages.");
+        }
 
         setTitle("Secure Exam Paper Viewer");
         setUndecorated(true);
@@ -128,6 +159,7 @@ public class PdfViewerFrame extends JFrame {
         JButton btnNext = new JButton("Next >");
         JButton btnZoomOut = new JButton("Zoom -");
         JButton btnZoomIn = new JButton("Zoom +");
+        JButton btnSimulatePhone = new JButton("Simulate Phone Detected");
         JButton btnFinish = new JButton("Submit & Logout");
 
         pageInfoLabel.setForeground(Color.WHITE);
@@ -168,12 +200,21 @@ public class PdfViewerFrame extends JFrame {
                 onSessionFinished.run();
             }
         });
+        btnSimulatePhone.setVisible(demoControls);
+        btnSimulatePhone.setBackground(new Color(185, 28, 28));
+        btnSimulatePhone.setForeground(Color.WHITE);
+        btnSimulatePhone.addActionListener(e -> {
+            if (onSimulatePhoneDetected != null) {
+                onSimulatePhoneDetected.run();
+            }
+        });
 
         controls.add(btnPrev);
         controls.add(pageInfoLabel);
         controls.add(btnNext);
         controls.add(btnZoomOut);
         controls.add(btnZoomIn);
+        controls.add(btnSimulatePhone);
         controls.add(btnFinish);
         topBar.add(controls, BorderLayout.EAST);
 
@@ -181,10 +222,14 @@ public class PdfViewerFrame extends JFrame {
 
         pageImageLabel.setBackground(new Color(30, 41, 59));
         pageImageLabel.setOpaque(true);
-        JScrollPane scroll = new JScrollPane(pageImageLabel);
-        scroll.getVerticalScrollBar().setUnitIncrement(24);
-        scroll.setTransferHandler(null);
-        add(scroll, BorderLayout.CENTER);
+        pageImageLabel.setHorizontalAlignment(SwingConstants.CENTER);
+        pageImageLabel.setVerticalAlignment(SwingConstants.CENTER);
+        pageImageLabel.setOpaque(true);
+        pageImageLabel.setBackground(new Color(30, 41, 59));
+        pageScrollPane = new JScrollPane(pageImageLabel);
+        pageScrollPane.getVerticalScrollBar().setUnitIncrement(24);
+        pageScrollPane.setTransferHandler(null);
+        add(pageScrollPane, BorderLayout.CENTER);
     }
 
     private void installKioskGuards() {
@@ -240,6 +285,9 @@ public class PdfViewerFrame extends JFrame {
         if (closed || renderer == null) return;
         try {
             rawCurrentPage = renderer.renderImageWithDPI(currentPage, currentDpi);
+            if (rawCurrentPage == null) {
+                throw new IOException("PDFBox returned no image for page " + (currentPage + 1) + ".");
+            }
             pageInfoLabel.setText("Page " + (currentPage + 1) + " / " + Math.max(1, totalPages));
             refreshWatermarkOnly();
         } catch (IOException e) {
@@ -251,7 +299,16 @@ public class PdfViewerFrame extends JFrame {
         if (closed || rawCurrentPage == null) return;
         String ts = LocalDateTime.now().format(WATERMARK_FMT);
         BufferedImage watermarked = WatermarkRenderer.applyWatermark(rawCurrentPage, studentId, studentName, examId, ts);
+        pageImageLabel.setText("");
         pageImageLabel.setIcon(new ImageIcon(watermarked));
+        pageImageLabel.setPreferredSize(new Dimension(watermarked.getWidth(), watermarked.getHeight()));
+        pageImageLabel.setMinimumSize(new Dimension(watermarked.getWidth(), watermarked.getHeight()));
+        pageImageLabel.revalidate();
+        pageImageLabel.repaint();
+        if (pageScrollPane != null) {
+            pageScrollPane.revalidate();
+            pageScrollPane.repaint();
+        }
     }
 
     public void closeAndWipe() {

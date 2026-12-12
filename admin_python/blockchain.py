@@ -27,7 +27,18 @@ VALID_EVENT_TYPES = frozenset(
         "TAMPER_DETECTED",
         "PAPER_DESTROYED",
         "EXAM_TIMEOUT",
+        "EXAM_COMPLETED",
         "LOGOUT",
+        "NODE_ONLINE",
+        "NODE_OFFLINE",
+        "EXAM_STARTED",
+        "PHONE_DETECTED",
+        "EXAM_AUTO_SUBMITTED",
+        "ALERT_CLEARED",
+        "CAMERA_LOST",
+        "NO_PERSON",
+        "MULTIPLE_PERSONS",
+        "PROCTOR_HEARTBEAT",
     }
 )
 

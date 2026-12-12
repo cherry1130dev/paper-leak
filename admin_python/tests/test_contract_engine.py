@@ -9,6 +9,7 @@ from profiles import (
     STATUS_LOCKED_OUT,
     STATUS_PRECHECK_PASSED,
     STATUS_TAMPERED,
+    STATUS_TERMINATED_PHONE,
     StudentProfile,
 )
 
@@ -98,3 +99,13 @@ def test_contract_engine_allows_preunlock_data_and_unlock_window_key(tmp_path: P
     assert d_key.allowed is True
     assert d_key.event_type == "KEY_RELEASED"
     assert bc.chain[-1].data["decision"] == "ALLOW"
+
+
+def test_contract_engine_rule_f_blocks_phone_terminated_student(tmp_path: Path):
+    bc, profiles, exam, engine = _setup_fixture(tmp_path)
+    engine.apply_phone_violation("STU1", exam.exam_id, "CTR-A", 0.95, "d" * 64)
+
+    decision = engine.evaluate("KEY_RELEASE", "STU1", exam, server_time_ms=1_010_000)
+    assert not decision.allowed
+    assert decision.rule_failed == "rule_f_violation_policy"
+    assert profiles.get_live_state("STU1").status == STATUS_TERMINATED_PHONE

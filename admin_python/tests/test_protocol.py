@@ -233,6 +233,76 @@ def test_protocol_wrong_key_lockout_and_tamper_destroy(tmp_path: Path):
         server.stop()
 
 
+def test_violation_message_hmac_validation(tmp_path: Path):
+        server, port, bc, profiles, _, _ = _start_test_server(tmp_path)
+        client = MockStudentClient("127.0.0.1", port, "STU1", "123456")
+        client.authenticate()
+        payload = {
+            "type": "PHONE_DETECTED",
+            "student_id": "STU1",
+            "node_id": "CTR-01",
+            "exam_id": "EXAM-2026",
+            "confidence": 0.95,
+            "evidence_sha256": "d" * 64,
+            "ts": now_ms(),
+        }
+        client.send("VIOLATION", payload, sign=True)
+        time.sleep(0.2)
+        assert profiles.get_live_state("STU1").status == "TERMINATED - PHONE"
+
+        client.send("VIOLATION", payload, sign=False)
+        error = client.recv()
+        assert error["type"] == "ERROR"
+        assert error["payload"]["code"] == "SECURITY_REJECTED"
+        client.close()
+        server.stop()
+
+
+def test_phone_violation_only_terminates_the_triggering_student(tmp_path: Path):
+        server, port, bc, profiles, exam, _ = _start_test_server(tmp_path)
+        client1 = MockStudentClient("127.0.0.1", port, "STU1", "123456")
+        client2 = MockStudentClient("127.0.0.1", port, "STU2", "654321")
+        client1.authenticate()
+        client2.authenticate()
+
+        client1.send(
+            "VIOLATION",
+            {
+                "type": "PHONE_DETECTED",
+                "student_id": "STU1",
+                "node_id": "CTR-01",
+                "exam_id": exam.exam_id,
+                "confidence": 0.95,
+                "evidence_sha256": "d" * 64,
+                "ts": now_ms(),
+            },
+            exam_id=exam.exam_id,
+        )
+        time.sleep(0.2)
+
+        assert profiles.get_live_state("STU1").status == "TERMINATED - PHONE"
+        assert profiles.get_live_state("STU2").status != "TERMINATED - PHONE"
+        client1.close()
+        client2.close()
+        server.stop()
+
+
+def test_normal_exam_completion_is_not_logged_as_timeout(tmp_path: Path):
+        server, port, bc, profiles, _, _ = _start_test_server(tmp_path)
+        client = MockStudentClient("127.0.0.1", port, "STU1", "123456")
+        client.authenticate()
+        client.send("EXAM_END", {"reason": "EXAM_COMPLETED"})
+        time.sleep(0.2)
+
+        assert profiles.get_live_state("STU1").status == "Completed"
+        assert bc.get_blocks()[-1].event_type == "EXAM_COMPLETED"
+        assert "EXAM_TIMEOUT" not in [block.event_type for block in bc.get_blocks()]
+        client.close()
+        time.sleep(0.2)
+        assert profiles.get_live_state("STU1").status == "Completed"
+        server.stop()
+
+
 def test_send_encrypted_key_stages_before_unlock_and_releases_after(tmp_path: Path):
     server, port, bc, profiles, exam, plaintext = _start_test_server(tmp_path, unlock_offset_ms=30_000)
     c1 = MockStudentClient("127.0.0.1", port, "STU1", "123456")

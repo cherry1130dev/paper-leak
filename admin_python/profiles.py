@@ -20,6 +20,8 @@ STATUS_PAPER_RECEIVED = "Paper received"
 STATUS_UNLOCKED = "Unlocked"
 STATUS_LOCKED_OUT = "Locked-out"
 STATUS_TAMPERED = "Tampered"
+STATUS_TERMINATED_PHONE = "TERMINATED - PHONE"
+STATUS_COMPLETED = "Completed"
 
 ALL_LIVE_STATUSES = (
     STATUS_OFFLINE,
@@ -29,6 +31,8 @@ ALL_LIVE_STATUSES = (
     STATUS_UNLOCKED,
     STATUS_LOCKED_OUT,
     STATUS_TAMPERED,
+    STATUS_TERMINATED_PHONE,
+    STATUS_COMPLETED,
 )
 
 
@@ -75,6 +79,7 @@ class StudentLiveState:
     locked_out: bool = False
     remote_addr: str = ""
     last_seen_ms: int = 0
+    camera_last_seen_ms: int = 0
 
 
 @dataclass
@@ -228,7 +233,14 @@ class ProfileStore:
                 state.wrong_attempts = 0
                 state.destroyed = False
                 state.locked_out = False
-                if state.status in {STATUS_PAPER_RECEIVED, STATUS_UNLOCKED, STATUS_LOCKED_OUT, STATUS_TAMPERED}:
+                if state.status in {
+                    STATUS_PAPER_RECEIVED,
+                    STATUS_UNLOCKED,
+                    STATUS_LOCKED_OUT,
+                    STATUS_TAMPERED,
+                    STATUS_TERMINATED_PHONE,
+                    STATUS_COMPLETED,
+                }:
                     state.status = STATUS_PRECHECK_PASSED if state.precheck_passed else STATUS_CONNECTED
 
     def snapshot(self) -> list[tuple[StudentProfile, StudentLiveState]]:

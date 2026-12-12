@@ -8,6 +8,7 @@ import javax.swing.Box;
 import javax.swing.BoxLayout;
 import javax.swing.JButton;
 import javax.swing.JFrame;
+import javax.swing.ImageIcon;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
@@ -17,6 +18,7 @@ import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import javax.swing.WindowConstants;
 import java.awt.BorderLayout;
 import java.awt.CardLayout;
@@ -31,9 +33,14 @@ import java.awt.Insets;
 import java.awt.KeyEventDispatcher;
 import java.awt.KeyboardFocusManager;
 import java.awt.Toolkit;
+import java.awt.Image;
 import java.awt.datatransfer.StringSelection;
 import java.awt.event.KeyEvent;
 import java.security.MessageDigest;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import javax.imageio.ImageIO;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -101,6 +108,7 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
     private final JButton btnUnlockPaper = new JButton("Decrypt & Open Paper");
 
     private NetworkClient networkClient;
+    private CameraHubClient cameraHubClient;
     private PdfViewerFrame viewerFrame;
 
     private volatile String targetAdminHost;
@@ -111,6 +119,7 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
     private volatile List<String> latestEnvIssues = List.of();
 
     private volatile String currentStudentId = "";
+    private volatile String currentNodeId = "";
     private volatile String currentStudentName = "";
     private volatile String currentExamId = "";
     private volatile String expectedFileSha256 = "";
@@ -120,12 +129,26 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
     private volatile boolean keyReleasedByServer = false;
     private volatile boolean examActive = false;
     private volatile int wrongKeyAttempts = 0;
+    private volatile boolean phoneTerminationTriggered = false;
+    private byte[] lastCameraFrame;
 
     private byte[] serverReleasedKey;
     private String releasedKeyDisplayValue = "";
     private String copiedKeyBuffer = "";
+    private final JLabel lblCameraPreview = new JLabel("Camera preview", SwingConstants.CENTER);
+    private final JLabel lblLoginCameraPreview = new JLabel("Camera preview", SwingConstants.CENTER);
+    private final JButton btnSimulatePhone = new JButton("Simulate Phone Detected");
 
     public LoginFrame(AppConfig config, TamperGuard tamperGuard, boolean crashLeftoverOnStartup) {
+        this(config, tamperGuard, crashLeftoverOnStartup, new AppConfig.CliOptions("", "", "", -1, -1, ""));
+    }
+
+    public LoginFrame(
+            AppConfig config,
+            TamperGuard tamperGuard,
+            boolean crashLeftoverOnStartup,
+            AppConfig.CliOptions options
+    ) {
         this.config = config;
         this.tamperGuard = tamperGuard;
         this.crashLeftoverOnStartup = crashLeftoverOnStartup;
@@ -134,16 +157,35 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
         this.timerService = new TimerService();
         this.precheckService = new PrecheckService(config);
 
-        setTitle("ExamSec Student Kiosk");
-        setUndecorated(true);
-        setAlwaysOnTop(true);
+        boolean kiosk = config.kioskFullscreen || "NETWORK".equalsIgnoreCase(config.mode);
+        setTitle(options.windowTitle().isBlank() ? "ExamSec Student Kiosk" : options.windowTitle());
+        setUndecorated(kiosk);
+        setAlwaysOnTop(kiosk);
         setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
-        setExtendedState(JFrame.MAXIMIZED_BOTH);
-        setBounds(getGraphicsConfiguration().getBounds());
+        if (kiosk) {
+            setExtendedState(JFrame.MAXIMIZED_BOTH);
+            setBounds(getGraphicsConfiguration().getBounds());
+        } else {
+            setSize(960, 720);
+            if (options.x() >= 0 && options.y() >= 0) {
+                setLocation(options.x(), options.y());
+            } else {
+                setLocationRelativeTo(null);
+            }
+        }
 
         buildCards();
         setContentPane(rootCards);
         installKioskKeyGuards();
+        if ("LOCAL_DEMO".equalsIgnoreCase(config.mode)) {
+            cameraHubClient = new CameraHubClient(this::onCameraFrame);
+            cameraHubClient.start();
+        }
+        txtStudentId.setText(options.studentId());
+        currentNodeId = options.nodeId();
+        if ("LOCAL_DEMO".equalsIgnoreCase(config.mode) && !options.pin().isBlank()) {
+            txtPin.setText(options.pin());
+        }
 
         if (crashLeftoverOnStartup) {
             lblCrashWarning.setText("Notice: Prior unclean shutdown detected — leftover file wiped.");
@@ -179,7 +221,10 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
         card.add(title);
         card.add(Box.createVerticalStrut(10));
 
-        JLabel sub = new JLabel("Verifying camera, keyboard, Wi-Fi, and Admin server (" + targetAdminHost + ":" + targetAdminPort + ")");
+        String checkText = "LOCAL_DEMO".equalsIgnoreCase(config.mode)
+                ? "Verifying CameraHub and local Admin server (" + targetAdminHost + ":" + targetAdminPort + ")"
+                : "Verifying camera, keyboard, Wi-Fi, and Admin server (" + targetAdminHost + ":" + targetAdminPort + ")";
+        JLabel sub = new JLabel(checkText);
         sub.setFont(new Font("SansSerif", Font.PLAIN, 13));
         sub.setForeground(new Color(100, 116, 139));
         sub.setAlignmentX(Component.CENTER_ALIGNMENT);
@@ -227,6 +272,9 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
 
         txtAdminIp.setText(targetAdminHost);
         txtAdminPort.setText(String.valueOf(targetAdminPort));
+        boolean localDemo = "LOCAL_DEMO".equalsIgnoreCase(config.mode);
+        txtAdminIp.setEditable(!localDemo);
+        txtAdminPort.setEditable(!localDemo);
 
         controls.add(new JLabel("Admin IP:"));
         controls.add(txtAdminIp);
@@ -264,7 +312,7 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
 
         JPanel card = new JPanel(new BorderLayout());
         card.setBackground(Color.WHITE);
-        card.setPreferredSize(new Dimension(500, 340));
+        card.setPreferredSize(new Dimension(500, 520));
         card.setBorder(BorderFactory.createLineBorder(new Color(203, 213, 225), 2));
 
         JPanel header = new JPanel(new BorderLayout());
@@ -291,6 +339,13 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
         lblCrashWarning.setFont(new Font("SansSerif", Font.BOLD, 11));
         lblCrashWarning.setAlignmentX(Component.CENTER_ALIGNMENT);
         body.add(lblCrashWarning);
+        body.add(Box.createVerticalStrut(10));
+
+        lblLoginCameraPreview.setPreferredSize(new Dimension(320, 180));
+        lblLoginCameraPreview.setMinimumSize(new Dimension(320, 180));
+        lblLoginCameraPreview.setAlignmentX(Component.CENTER_ALIGNMENT);
+        lblLoginCameraPreview.setVisible(config.showPreview);
+        body.add(lblLoginCameraPreview);
         body.add(Box.createVerticalStrut(10));
 
         JPanel form = new JPanel(new GridBagLayout());
@@ -363,9 +418,21 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
         lblLobbyHeader.setForeground(Color.WHITE);
         top.add(lblLobbyHeader, BorderLayout.WEST);
 
+        JPanel east = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        east.setOpaque(false);
+        lblCameraPreview.setPreferredSize(new Dimension(320, 180));
+        lblCameraPreview.setVisible(config.showPreview);
+        east.add(lblCameraPreview);
+        btnSimulatePhone.setVisible(config.demoControls);
+        btnSimulatePhone.addActionListener(e -> handlePhoneTermination(
+                1.0,
+                lastCameraFrame != null ? lastCameraFrame : "simulated-phone".getBytes(StandardCharsets.UTF_8)
+        ));
+        east.add(btnSimulatePhone);
         JButton btnLogout = new JButton("Logout");
         btnLogout.addActionListener(e -> logoutAndReset("Student logged out from lobby"));
-        top.add(btnLogout, BorderLayout.EAST);
+        east.add(btnLogout);
+        top.add(east, BorderLayout.EAST);
         panel.add(top, BorderLayout.NORTH);
 
         JPanel bodyWrap = new JPanel(new GridBagLayout());
@@ -651,7 +718,14 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
         new Thread(() -> {
             try {
                 networkClient = new NetworkClient(config, timerService, tamperGuard, this);
-                networkClient.connectAndAuthenticate(targetAdminHost, targetAdminPort, sid, pin, crashLeftoverOnStartup);
+                networkClient.connectAndAuthenticate(
+                        targetAdminHost,
+                        targetAdminPort,
+                        sid,
+                        currentNodeId,
+                        pin,
+                        crashLeftoverOnStartup
+                );
                 networkClient.sendPrecheckStatus(true, List.of(), latestEnvIssues);
             } catch (Exception ex) {
                 SwingUtilities.invokeLater(() -> {
@@ -686,6 +760,14 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
             byte[] decryptedPdf = CryptoService.decryptAesGcm(pkgBytes, enteredKey);
             CryptoService.wipe(pkgBytes);
 
+            if (decryptedPdf.length < 5
+                    || decryptedPdf[0] != '%' || decryptedPdf[1] != 'P'
+                    || decryptedPdf[2] != 'D' || decryptedPdf[3] != 'F'
+                    || decryptedPdf[4] != '-') {
+                CryptoService.wipe(decryptedPdf);
+                throw new IOException("Decrypted paper is not a valid PDF.");
+            }
+
             String actualFileSha = CryptoService.sha256Hex(decryptedPdf);
             if (!expectedFileSha256.isEmpty() && !actualFileSha.equals(expectedFileSha256)) {
                 CryptoService.wipe(decryptedPdf);
@@ -710,8 +792,10 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
                     currentStudentId,
                     currentStudentName,
                     currentExamId,
-                    () -> logoutAndReset("Student finished exam"),
-                    this::shutdownKiosk
+                    this::completeExamAndReset,
+                    this::shutdownKiosk,
+                    config.demoControls,
+                    this::simulatePhoneDetected
             );
             setVisible(false);
             viewerFrame.setVisible(true);
@@ -770,12 +854,121 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
             viewerFrame.closeAndWipe();
             viewerFrame = null;
         }
+
         if (networkClient != null && networkClient.isConnected()) {
             networkClient.close();
         }
         setVisible(true);
         JOptionPane.showMessageDialog(this, "SESSION STOPPED:\n" + reason, "Connection / Security Alert", JOptionPane.ERROR_MESSAGE);
         resetToLogin();
+    }
+
+    private void onCameraFrame(
+            byte[] jpeg,
+            int persons,
+            int phones,
+            double confidence,
+            boolean phoneDetected,
+            List<String> warnings
+    ) {
+        lastCameraFrame = jpeg;
+        if (networkClient != null) {
+            networkClient.updateProctorCounts(persons, phones);
+            networkClient.updateProctorWarnings(warnings);
+        }
+        SwingUtilities.invokeLater(() -> {
+            try {
+                var image = ImageIO.read(new ByteArrayInputStream(jpeg));
+                if (image != null) {
+                    Image scaled = image.getScaledInstance(320, 180, Image.SCALE_SMOOTH);
+                    for (JLabel preview : List.of(lblCameraPreview, lblLoginCameraPreview)) {
+                        preview.setIcon(new ImageIcon(scaled));
+                        preview.setText("");
+                        preview.revalidate();
+                        preview.repaint();
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        });
+        if (phoneDetected && examActive && !phoneTerminationTriggered) {
+            SwingUtilities.invokeLater(() -> {
+                if (shouldTriggerPhoneViolation(
+                        phoneDetected,
+                        examActive,
+                        isExamWindowActive(),
+                        phoneTerminationTriggered
+                )) {
+                    handlePhoneTermination(confidence, jpeg);
+                }
+            });
+        }
+    }
+
+    static boolean shouldTriggerPhoneViolation(
+            boolean phoneDetected,
+            boolean examActive,
+            boolean windowActive,
+            boolean terminationTriggered
+    ) {
+        return phoneDetected && examActive && windowActive && !terminationTriggered;
+    }
+
+    private boolean isExamWindowActive() {
+        return isExamWindowActive(isActive(), viewerFrame != null && viewerFrame.isActive());
+    }
+
+    static boolean isExamWindowActive(boolean loginActive, boolean viewerActive) {
+        return loginActive || viewerActive;
+    }
+
+    private void simulatePhoneDetected() {
+        byte[] evidence = lastCameraFrame != null
+                ? lastCameraFrame
+                : "simulated-phone".getBytes(StandardCharsets.UTF_8);
+        handlePhoneTermination(1.0, evidence);
+    }
+
+    private void handlePhoneTermination(double confidence, byte[] evidenceFrame) {
+        if (phoneTerminationTriggered) return;
+        phoneTerminationTriggered = true;
+        examActive = false;
+        packageReady = false;
+        keyReleasedByServer = false;
+        CryptoService.wipe(serverReleasedKey);
+        serverReleasedKey = null;
+        timerService.stop();
+        tamperGuard.wipeTrackedPackage();
+        if (viewerFrame != null) {
+            viewerFrame.closeAndWipe();
+            viewerFrame = null;
+        }
+        String evidenceSha = CryptoService.sha256Hex(evidenceFrame);
+        if (networkClient != null && networkClient.isConnected()) {
+            networkClient.sendViolation(confidence, evidenceSha, evidenceFrame);
+            networkClient.sendExamEnd("AUTO_SUBMITTED_PHONE_DETECTED");
+            networkClient.sendLogout("Phone violation auto-logout");
+            networkClient.close();
+        }
+        JPanel red = new JPanel(new GridBagLayout());
+        red.setBackground(RED);
+        JLabel message = new JLabel(
+                "<html><div style='text-align:center'>Exam terminated: mobile phone detected.<br>"
+                        + "Your exam has been submitted and the admin has been notified.</div></html>",
+                SwingConstants.CENTER
+        );
+        message.setForeground(Color.WHITE);
+        message.setFont(new Font("SansSerif", Font.BOLD, 24));
+        red.add(message);
+        setContentPane(red);
+        revalidate();
+        repaint();
+        Timer closeTimer = new Timer(5000, e -> {
+            dispose();
+            System.exit(0);
+        });
+        closeTimer.setRepeats(false);
+        closeTimer.start();
     }
 
     private void logoutAndReset(String reason) {
@@ -792,6 +985,26 @@ public class LoginFrame extends JFrame implements NetworkClient.Listener {
         }
         if (networkClient != null && networkClient.isConnected()) {
             networkClient.sendLogout(reason);
+            networkClient.close();
+        }
+        resetToLogin();
+    }
+
+    private void completeExamAndReset() {
+        examActive = false;
+        CryptoService.wipe(serverReleasedKey);
+        serverReleasedKey = null;
+        releasedKeyDisplayValue = "";
+        copiedKeyBuffer = "";
+        timerService.stop();
+        tamperGuard.wipeTrackedPackage();
+        if (viewerFrame != null) {
+            viewerFrame.closeAndWipe();
+            viewerFrame = null;
+        }
+        if (networkClient != null && networkClient.isConnected()) {
+            networkClient.sendExamEnd("EXAM_COMPLETED");
+            networkClient.sendLogout("Student completed exam");
             networkClient.close();
         }
         resetToLogin();

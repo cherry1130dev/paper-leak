@@ -52,6 +52,10 @@ public class NetworkClient {
     private volatile boolean running = false;
     private volatile boolean intentionalClose = false;
     private volatile String studentId = "";
+    private volatile String nodeId = "";
+    private volatile int lastPersons;
+    private volatile int lastPhones;
+    private volatile java.util.List<String> lastWarnings = java.util.List.of();
     private volatile String currentExamId = "";
     private byte[] sessionKey;
     private final Set<String> seenServerNonces = Collections.synchronizedSet(new HashSet<>());
@@ -76,7 +80,19 @@ public class NetworkClient {
 
     public void connectAndAuthenticate(String host, int port, String studentId, String pin, boolean crashLeftover)
             throws IOException, GeneralSecurityException {
+        connectAndAuthenticate(host, port, studentId, "", pin, crashLeftover);
+    }
+
+    public void connectAndAuthenticate(
+            String host,
+            int port,
+            String studentId,
+            String nodeId,
+            String pin,
+            boolean crashLeftover
+    ) throws IOException, GeneralSecurityException {
         this.studentId = studentId;
+        this.nodeId = nodeId;
         this.intentionalClose = false;
         this.seenServerNonces.clear();
 
@@ -87,7 +103,9 @@ public class NetworkClient {
         writer = new PrintWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true);
 
         // 1. HELLO (unsigned)
-        sendEnvelope("HELLO", new JsonObject(), "", false);
+        JsonObject helloPayload = new JsonObject();
+        if (!nodeId.isBlank()) helloPayload.addProperty("node_id", nodeId);
+        sendEnvelope("HELLO", helloPayload, "", false);
 
         // 2. CHALLENGE
         JsonObject chMsg = readLineBlocking();
@@ -119,6 +137,7 @@ public class NetworkClient {
         JsonObject authPayload = new JsonObject();
         authPayload.addProperty("challenge", challengeHex);
         authPayload.addProperty("crash_leftover", crashLeftover);
+        if (!nodeId.isBlank()) authPayload.addProperty("node_id", nodeId);
         sendEnvelope("AUTH", authPayload, "", true);
 
         // 4. AUTH_OK or DESTROY/ERROR
@@ -170,6 +189,7 @@ public class NetworkClient {
                 Thread.sleep(5000);
                 if (running) {
                     sendTimeSync();
+                    sendProctorHeartbeat(lastPersons, lastPhones);
                 }
             } catch (InterruptedException e) {
                 break;
@@ -406,6 +426,43 @@ public class NetworkClient {
         JsonObject p = new JsonObject();
         p.addProperty("reason", reason);
         sendEnvelope("EXAM_END", p, currentExamId, true);
+    }
+
+    public void sendViolation(double confidence, String evidenceSha256, byte[] evidenceFrame) {
+        if (!running) return;
+        JsonObject p = new JsonObject();
+        p.addProperty("type", "PHONE_DETECTED");
+        p.addProperty("student_id", studentId);
+        p.addProperty("node_id", nodeId);
+        p.addProperty("exam_id", currentExamId);
+        p.addProperty("ts", timerService.currentServerTimeMs());
+        p.addProperty("confidence", confidence);
+        p.addProperty("evidence_sha256", evidenceSha256);
+        p.addProperty("evidence_b64", Base64.getEncoder().encodeToString(evidenceFrame));
+        sendEnvelope("VIOLATION", p, currentExamId, true);
+    }
+
+    public void updateProctorCounts(int persons, int phones) {
+        lastPersons = persons;
+        lastPhones = phones;
+    }
+
+    public void updateProctorWarnings(java.util.List<String> warnings) {
+        lastWarnings = warnings;
+    }
+
+    public void sendProctorHeartbeat(int persons, int phones) {
+        if (!running) return;
+        JsonObject p = new JsonObject();
+        p.addProperty("student_id", studentId);
+        p.addProperty("node_id", nodeId);
+        p.addProperty("persons", persons);
+        p.addProperty("phones", phones);
+        p.addProperty("ts", timerService.currentServerTimeMs());
+        com.google.gson.JsonArray warningArr = new com.google.gson.JsonArray();
+        for (String warning : lastWarnings) warningArr.add(warning);
+        p.add("warnings", warningArr);
+        sendEnvelope("PROCTOR_HEARTBEAT", p, currentExamId, true);
     }
 
     public void sendLogout(String reason) {

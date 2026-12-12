@@ -1,2 +1,6 @@
 cryptography>=42.0.0
 pytest>=8.0.0
+opencv-python>=4.10.0
+ultralytics>=8.3.0
+numpy>=1.26.0
+PyMuPDF>=1.26.0

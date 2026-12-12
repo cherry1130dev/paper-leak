@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import json
+import random
 import secrets
 import socket
 import threading
@@ -14,10 +16,12 @@ from typing import Any, Callable
 
 from blockchain import Blockchain
 from contract_engine import ContractEngine
+from nodes import ALERT, EXAM_RUNNING, NodeRegistry
 from crypto_utils import (
     compute_message_hmac,
     derive_session_key,
     generate_nonce_hex,
+    sha256_bytes,
     verify_message_hmac,
     wrap_key_for_session,
 )
@@ -30,7 +34,10 @@ from profiles import (
     STATUS_PAPER_RECEIVED,
     STATUS_PRECHECK_PASSED,
     STATUS_TAMPERED,
+    STATUS_COMPLETED,
+    STATUS_TERMINATED_PHONE,
     STATUS_UNLOCKED,
+    StudentProfile,
 )
 
 
@@ -78,9 +85,12 @@ class ClientHandler(threading.Thread):
         self.running = True
 
         self.student_id: str | None = None
+        self.node_id: str | None = None
         self.session_key: bytes | None = None
         self.challenge_hex: str | None = None
         self.authenticated = False
+        self.last_proctor_heartbeat_ms = 0
+        self.camera_lost_logged = False
 
     def send_envelope(
         self,
@@ -218,6 +228,10 @@ class ClientHandler(threading.Thread):
             "TAMPER": self._handle_tamper,
             "EXAM_END": self._handle_exam_end,
             "LOGOUT": self._handle_logout,
+            "VIOLATION": self._handle_violation,
+            "PROCTOR_HEARTBEAT": self._handle_proctor_heartbeat,
+            "ADMIN_ALERT_ACK": self._handle_alert_ack,
+            "NODE_HELLO": self._handle_node_hello,
         }
         handler = handlers.get(msg_type)
         if handler is None:
@@ -232,6 +246,9 @@ class ClientHandler(threading.Thread):
             return
 
         student_id = str(msg.get("student_id", "")).strip()
+        node_id = str((msg.get("payload") or {}).get("node_id", "")).strip()
+        if node_id:
+            self.node_id = node_id
         profile = self.server.profiles.get_profile(student_id)
         if profile is None:
             self.server.blockchain.add_event(
@@ -312,6 +329,9 @@ class ClientHandler(threading.Thread):
             return
 
         self.authenticated = True
+        auth_node = str(payload.get("node_id", "")).strip()
+        if auth_node:
+            self.node_id = auth_node
         self.server.register_client(self.student_id, self)
 
         live = self.server.profiles.get_live_state(self.student_id)
@@ -330,6 +350,15 @@ class ClientHandler(threading.Thread):
                     "reason": "Client reported leftover package from prior abnormal exit/crash.",
                 },
             )
+            if self.node_id:
+                try:
+                    self.server.node_registry.register_login(self.student_id, self.node_id)
+                    if self.server.get_exam() is not None:
+                        self.server.node_registry.set_state(self.node_id, EXAM_RUNNING)
+                except KeyError:
+                    self._send_error("UNKNOWN_NODE", f"Node '{self.node_id}' is not registered.", sign=True)
+                    self.running = False
+                    return
             self.send_envelope(
                 "DESTROY",
                 {"reason": "Abnormal prior shutdown detected; session locked."},
@@ -361,6 +390,7 @@ class ClientHandler(threading.Thread):
                 "student_id": self.student_id,
                 "name": profile.name,
                 "center_id": profile.center_id,
+                "node_id": self.node_id or profile.center_id,
                 "remote_addr": f"{self.addr[0]}:{self.addr[1]}",
             },
         )
@@ -552,21 +582,103 @@ class ClientHandler(threading.Thread):
 
     def _handle_exam_end(self, payload: dict[str, Any], msg: dict[str, Any]) -> None:
         assert self.student_id is not None
+        reason = str(payload.get("reason", "Exam time expired"))
+        if reason == "AUTO_SUBMITTED_PHONE_DETECTED":
+            return
+        event_type = "EXAM_COMPLETED" if reason == "EXAM_COMPLETED" else "EXAM_TIMEOUT"
         self.server.blockchain.add_event(
-            "EXAM_TIMEOUT",
+            event_type,
             {
                 "student_id": self.student_id,
                 "exam_id": self.server.current_exam_id(),
-                "reason": str(payload.get("reason", "Exam time expired")),
+                "reason": reason,
             },
         )
         live = self.server.profiles.get_live_state(self.student_id)
         if not live.locked_out and not live.destroyed:
             self.server.profiles.update_live_state(
                 self.student_id,
-                status=STATUS_PRECHECK_PASSED if live.precheck_passed else STATUS_CONNECTED,
+                status=STATUS_COMPLETED if event_type == "EXAM_COMPLETED" else (
+                    STATUS_PRECHECK_PASSED if live.precheck_passed else STATUS_CONNECTED
+                ),
             )
         self.server.notify_ui()
+
+    def _handle_violation(self, payload: dict[str, Any], msg: dict[str, Any]) -> None:
+        assert self.student_id is not None
+        violation_type = str(payload.get("type", ""))
+        if violation_type != "PHONE_DETECTED":
+            self._send_error("INVALID_VIOLATION", "Unsupported violation type.", sign=True)
+            return
+        node_id = str(payload.get("node_id", self.node_id or ""))
+        evidence_sha = str(payload.get("evidence_sha256", ""))
+        confidence = float(payload.get("confidence", 0.0))
+        evidence_b64 = str(payload.get("evidence_b64", ""))
+        if evidence_b64:
+            try:
+                evidence = base64.b64decode(evidence_b64)
+                if sha256_bytes(evidence) != evidence_sha:
+                    self._send_error("EVIDENCE_SHA_MISMATCH", "Evidence hash mismatch.", sign=True)
+                    return
+                evidence_dir = self.server.blockchain.chain_path.parent / "evidence"
+                evidence_dir.mkdir(parents=True, exist_ok=True)
+                evidence_path = evidence_dir / (
+                    f"{self.server.current_exam_id()}_{self.student_id}_{now_ms()}.jpg"
+                )
+                evidence_path.write_bytes(evidence)
+            except (binascii.Error, OSError, ValueError):
+                self._send_error("EVIDENCE_INVALID", "Evidence snapshot is invalid.", sign=True)
+                return
+        self.server.contract_engine.apply_phone_violation(
+            self.student_id,
+            self.server.current_exam_id(),
+            node_id,
+            confidence,
+            evidence_sha,
+        )
+        self.server.node_registry.set_state(node_id, ALERT)
+        self.server.notify_ui()
+
+    def _handle_proctor_heartbeat(self, payload: dict[str, Any], msg: dict[str, Any]) -> None:
+        assert self.student_id is not None
+        self.server.blockchain.add_event(
+            "PROCTOR_HEARTBEAT",
+            {
+                "student_id": self.student_id,
+                "node_id": str(payload.get("node_id", self.node_id or "")),
+                "persons": int(payload.get("persons", 0)),
+                "phones": int(payload.get("phones", 0)),
+                "timestamp": int(payload.get("ts", now_ms())),
+            },
+        )
+        self.last_proctor_heartbeat_ms = now_ms()
+        self.camera_lost_logged = False
+        self.server.profiles.update_live_state(
+            self.student_id,
+            camera_last_seen_ms=self.last_proctor_heartbeat_ms,
+        )
+        for warning in payload.get("warnings") or []:
+            event_type = str(warning)
+            if event_type in {"NO_PERSON", "MULTIPLE_PERSONS"}:
+                self.server.blockchain.add_event(
+                    event_type,
+                    {
+                        "student_id": self.student_id,
+                        "node_id": str(payload.get("node_id", self.node_id or "")),
+                        "exam_id": self.server.current_exam_id(),
+                    },
+                )
+        self.server.notify_ui()
+
+    def _handle_alert_ack(self, payload: dict[str, Any], msg: dict[str, Any]) -> None:
+        self.server.notify_ui()
+
+    def _handle_node_hello(self, payload: dict[str, Any], msg: dict[str, Any]) -> None:
+        node_id = str(payload.get("node_id", ""))
+        if node_id not in self.server.node_registry.nodes():
+            self._send_error("UNKNOWN_NODE", f"Node '{node_id}' is not registered.", sign=True)
+            return
+        self.node_id = node_id
 
     def _handle_logout(self, payload: dict[str, Any], msg: dict[str, Any]) -> None:
         assert self.student_id is not None
@@ -584,8 +696,18 @@ class ClientHandler(threading.Thread):
         self.running = False
         if self.student_id:
             self.server.unregister_client(self.student_id, self)
+            if self.node_id:
+                try:
+                    self.server.node_registry.register_logout(self.student_id, self.node_id)
+                except KeyError:
+                    pass
             live = self.server.profiles.get_live_state(self.student_id)
-            if live.status not in {STATUS_LOCKED_OUT, STATUS_TAMPERED}:
+            if live.status not in {
+                STATUS_LOCKED_OUT,
+                STATUS_TAMPERED,
+                STATUS_TERMINATED_PHONE,
+                STATUS_COMPLETED,
+            }:
                 self.server.profiles.update_live_state(
                     self.student_id,
                     status=STATUS_OFFLINE,
@@ -615,6 +737,7 @@ class AdminTCPServer:
         allow_internal_camera: bool = True,
         max_wrong_attempts: int = 3,
         on_update: Callable[[], None] | None = None,
+        node_registry: NodeRegistry | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -627,6 +750,11 @@ class AdminTCPServer:
         self.allow_internal_camera = allow_internal_camera
         self.max_wrong_attempts = max_wrong_attempts
         self.on_update = on_update
+        self.node_registry = node_registry or NodeRegistry(
+            self.blockchain.chain_path.parent / "nodes.json",
+            self.blockchain,
+            self.profiles,
+        )
 
         self.replay_guard = ReplayGuard(ttl_ms=max(60_000, clock_skew_seconds * 4000))
         self._state_lock = threading.RLock()
@@ -634,7 +762,9 @@ class AdminTCPServer:
         self._exam: ExamSession | None = None
         self._server_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
+        self._heartbeat_thread: threading.Thread | None = None
         self._running = False
+
 
     def notify_ui(self) -> None:
         if self.on_update is not None:
@@ -657,6 +787,12 @@ class AdminTCPServer:
             self._running = True
             self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True, name="AdminTCPAccept")
             self._accept_thread.start()
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_watch_loop,
+                daemon=True,
+                name="CameraHeartbeatWatch",
+            )
+            self._heartbeat_thread.start()
             return self.port
 
     def stop(self) -> None:
@@ -673,6 +809,89 @@ class AdminTCPServer:
             client.close()
         if self._accept_thread is not None and self._accept_thread.is_alive():
             self._accept_thread.join(timeout=2.0)
+        if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
+            self._heartbeat_thread.join(timeout=2.0)
+
+    def simulate_dummy_nodes(self) -> None:
+        """Open lightweight authenticated virtual-student connections."""
+        for index, node_id in enumerate(("CTR-01", "CTR-02", "CTR-03"), start=1):
+            student_id = f"DUMMY-{index}"
+            try:
+                self.profiles.add_profile(
+                    StudentProfile(student_id, f"Virtual Student {index}", node_id, "123456", allowed=True)
+                )
+            except ValueError:
+                pass
+            threading.Thread(
+                target=self._run_dummy_client,
+                args=(student_id, node_id),
+                daemon=True,
+            ).start()
+
+    def _run_dummy_client(self, student_id: str, node_id: str) -> None:
+        try:
+            with socket.create_connection((self.host, self.port), timeout=5) as sock:
+                reader = sock.makefile("r", encoding="utf-8")
+                session_key: bytes | None = None
+
+                def send(
+                    msg_type: str,
+                    payload: dict[str, Any],
+                    sign: bool = False,
+                    expect_response: bool = True,
+                ) -> dict[str, Any]:
+                    nonlocal session_key
+                    ts = now_ms()
+                    nonce = generate_nonce_hex(16)
+                    hmac = ""
+                    if sign:
+                        assert session_key is not None
+                        hmac = compute_message_hmac(
+                            session_key,
+                            msg_type,
+                            student_id,
+                            self.current_exam_id(),
+                            nonce,
+                            ts,
+                            payload,
+                        )
+                    envelope = {
+                        "type": msg_type,
+                        "student_id": student_id,
+                        "exam_id": self.current_exam_id(),
+                        "nonce": nonce,
+                        "timestamp": ts,
+                        "payload": payload,
+                        "hmac": hmac,
+                    }
+                    sock.sendall((json.dumps(envelope, separators=(",", ":")) + "\n").encode("utf-8"))
+                    if not expect_response:
+                        return {}
+                    response = json.loads(reader.readline())
+                    if sign and session_key is not None:
+                        assert verify_message_hmac(session_key, response)
+                    return response
+
+                challenge = send("HELLO", {"node_id": node_id})
+                payload = challenge["payload"]
+                session_key = derive_session_key(
+                    "123456",
+                    student_id,
+                    payload["challenge"],
+                    int(payload["kdf_iterations"]),
+                )
+                auth = send(
+                    "AUTH",
+                    {"challenge": payload["challenge"], "node_id": node_id, "crash_leftover": False},
+                    sign=True,
+                )
+                if auth["type"] != "AUTH_OK":
+                    return
+                send("PRECHECK_STATUS", {"passed": True, "issues": []}, sign=True, expect_response=False)
+                time.sleep(random.uniform(5.0, 10.0))
+                send("LOGOUT", {"reason": "Dummy node demo"}, sign=True, expect_response=False)
+        except (AssertionError, json.JSONDecodeError, KeyError, OSError, ValueError):
+            return
 
     def is_running(self) -> bool:
         return self._running
@@ -687,6 +906,34 @@ class AdminTCPServer:
                 break
             handler = ClientHandler(self, conn, addr)
             handler.start()
+
+    def _heartbeat_watch_loop(self) -> None:
+        while self._running:
+            time.sleep(5)
+            if not self._running or self.get_exam() is None:
+                continue
+            now = now_ms()
+            with self._state_lock:
+                clients = list(self._clients.values())
+            for client in clients:
+                if not client.authenticated:
+                    continue
+                if client.last_proctor_heartbeat_ms == 0:
+                    stale = True
+                else:
+                    stale = now - client.last_proctor_heartbeat_ms > 15_000
+                if stale and not client.camera_lost_logged:
+                    client.camera_lost_logged = True
+                    self.blockchain.add_event(
+                        "CAMERA_LOST",
+                        {
+                            "student_id": client.student_id,
+                            "node_id": client.node_id,
+                            "exam_id": self.current_exam_id(),
+                            "reason": "No proctor heartbeat for 15 seconds.",
+                        },
+                    )
+                    self.notify_ui()
 
     def register_client(self, student_id: str, handler: ClientHandler) -> None:
         with self._state_lock:
@@ -705,6 +952,10 @@ class AdminTCPServer:
             self._exam = exam
             self.profiles.reset_exam_states()
             clients = list(self._clients.values())
+
+        for node in self.node_registry.snapshot():
+            if node.students and node.status != ALERT:
+                self.node_registry.set_state(node.node_id, EXAM_RUNNING)
 
         for client in clients:
             if client.authenticated:

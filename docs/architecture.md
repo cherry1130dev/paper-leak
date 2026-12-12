@@ -1,28 +1,43 @@
 # System Architecture — Question Paper Leakage Prevention Using Blockchain
 
-## 1. High-Level Two-Laptop Offline Architecture
+## 1. High-Level Single-Laptop Local-Demo Architecture
 
 ```mermaid
 flowchart LR
-    subgraph AdminLaptop["ADMIN DEVICE (Exam Controller — Python 3 + Tkinter)"]
+    subgraph AdminLaptop["MAIN EXAM CENTER — MAIN-ADMIN (Python 3 + Tkinter)"]
         GUI["Admin GUI (Login, Profiles, Paper Upload, Countdown, Chain Viewer)"]
         CryptoPy["crypto_utils.py (PBKDF2, AES-256-GCM, Base32, HMAC-SHA256)"]
         Chain["blockchain.py (PoW Difficulty=3, chain.json)"]
         Contract["contract_engine.py (5 Smart-Contract Rules)"]
         Server["server.py (Multi-threaded TCP Server :5050)"]
+        Nodes["nodes.py (MAIN-ADMIN -> CTR node tree)"]
+        CameraHub["camera_hub.py (one camera, localhost :5051)"]
+        Detector["proctor/detector.py (person / phone debounce)"]
         GUI --> CryptoPy
         GUI --> Contract
         GUI --> Server
         Contract --> Chain
         Server --> Contract
         Server --> CryptoPy
+        Server --> Nodes
+        CameraHub --> Detector
     end
 
-    subgraph Network["Local Wi-Fi Hotspot (NO Internet)"]
-        TCP["TCP JSON-Lines :5050 (HMAC-SHA256 + Nonce Replay Guard + <=30s Skew)"]
+    subgraph Local["Localhost Only (NO Internet)"]
+        TCP["TCP JSON-Lines 127.0.0.1:5050"]
+        Feed["CameraHub JSON frames 127.0.0.1:5051"]
     end
 
-    subgraph StudentLaptop["STUDENT DEVICE (Exam Center — Java 17 Kiosk)"]
+    subgraph CTR01["CTR-01 — Exam Center 1"]
+        Student1["Student STU001"]
+    end
+    subgraph CTR02["CTR-02 — Exam Center 2"]
+        Student2["Student STU002"]
+    end
+    subgraph CTR03["CTR-03 — Exam Center 3"]
+        Student3["Dummy / future students"]
+    end
+    subgraph StudentLaptop["STUDENT WINDOWS (Java 17 Swing)"]
         Login["LoginFrame (Fullscreen Kiosk + Red Precheck Blocker)"]
         Precheck["PrecheckService (2s loop: Camera, USB Keyboard, No Internet/Adapters)"]
         NetJava["NetworkClient (Socket + PBKDF2 Session Key + HMAC)"]
@@ -36,7 +51,11 @@ flowchart LR
         CryptoJava --> Viewer
     end
 
+    Nodes --> CTR01
+    Nodes --> CTR02
+    Nodes --> CTR03
     Server <--> TCP <--> NetJava
+    CameraHub <--> Feed <--> Login
 ```
 
 ## 2. Authenticated Protocol & Lifecycle Sequence
@@ -46,6 +65,7 @@ sequenceDiagram
     participant A as Admin Server (Python)
     participant C as ContractEngine + Blockchain
     participant S as Student Kiosk (Java)
+    participant H as CameraHub + Detector
 
     Note over A,C: Admin uploads PDF, encrypts via AES-256-GCM, deletes plaintext
     A->>C: Add block PAPER_ENCRYPTED (file_sha256, ciphertext_sha256, unlock_ms)
@@ -91,5 +111,17 @@ sequenceDiagram
         S->>S: Wipe decrypted bytes & delete .enc
         S->>A: EXAM_END + LOGOUT
         A->>C: Log EXAM_TIMEOUT + LOGOUT
+    end
+
+    rect rgb(255, 235, 235)
+        Note over H,S: Continuous detection only while exam is open
+        H-->>S: CAMERA_FRAME (detections + phone debounce event)
+        S->>A: VIOLATION (PHONE_DETECTED, evidence SHA-256, HMAC)
+        A->>C: Apply VIOLATION_POLICY rule #6
+        C-->>A: PHONE_DETECTED + EXAM_AUTO_SUBMITTED + PAPER_DESTROYED
+        A-->>S: Alert / terminate
+        S->>A: EXAM_END (AUTO_SUBMITTED_PHONE_DETECTED)
+        S->>S: Wipe RAM, overwrite/delete .enc, close PDF, show red message
+        A->>A: NodeRegistry -> ALERT; Admin popup + evidence
     end
 ```
