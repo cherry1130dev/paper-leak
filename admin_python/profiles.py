@@ -21,6 +21,7 @@ STATUS_UNLOCKED = "Unlocked"
 STATUS_LOCKED_OUT = "Locked-out"
 STATUS_TAMPERED = "Tampered"
 STATUS_TERMINATED_PHONE = "TERMINATED - PHONE"
+STATUS_EXAM_CLOSED_PHONE = "EXAM CLOSED - PHONE"
 STATUS_COMPLETED = "Completed"
 
 ALL_LIVE_STATUSES = (
@@ -32,6 +33,7 @@ ALL_LIVE_STATUSES = (
     STATUS_LOCKED_OUT,
     STATUS_TAMPERED,
     STATUS_TERMINATED_PHONE,
+    STATUS_EXAM_CLOSED_PHONE,
     STATUS_COMPLETED,
 )
 
@@ -239,6 +241,7 @@ class ProfileStore:
                     STATUS_LOCKED_OUT,
                     STATUS_TAMPERED,
                     STATUS_TERMINATED_PHONE,
+                    STATUS_EXAM_CLOSED_PHONE,
                     STATUS_COMPLETED,
                 }:
                     state.status = STATUS_PRECHECK_PASSED if state.precheck_passed else STATUS_CONNECTED

@@ -36,6 +36,7 @@ from profiles import (
     STATUS_TAMPERED,
     STATUS_COMPLETED,
     STATUS_TERMINATED_PHONE,
+    STATUS_EXAM_CLOSED_PHONE,
     STATUS_UNLOCKED,
     StudentProfile,
 )
@@ -82,6 +83,8 @@ class ClientHandler(threading.Thread):
         self.conn = conn
         self.addr = addr
         self.send_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._closed = False
         self.running = True
 
         self.student_id: str | None = None
@@ -637,6 +640,10 @@ class ClientHandler(threading.Thread):
             evidence_sha,
         )
         self.server.node_registry.set_state(node_id, ALERT)
+        self.server.terminate_all_students(
+            triggering_student_id=self.student_id,
+            reason="GLOBAL_PHONE_DETECTED",
+        )
         self.server.notify_ui()
 
     def _handle_proctor_heartbeat(self, payload: dict[str, Any], msg: dict[str, Any]) -> None:
@@ -693,32 +700,37 @@ class ClientHandler(threading.Thread):
         self.running = False
 
     def close(self) -> None:
-        self.running = False
-        if self.student_id:
-            self.server.unregister_client(self.student_id, self)
-            if self.node_id:
-                try:
-                    self.server.node_registry.register_logout(self.student_id, self.node_id)
-                except KeyError:
-                    pass
-            live = self.server.profiles.get_live_state(self.student_id)
-            if live.status not in {
-                STATUS_LOCKED_OUT,
-                STATUS_TAMPERED,
-                STATUS_TERMINATED_PHONE,
-                STATUS_COMPLETED,
-            }:
-                self.server.profiles.update_live_state(
-                    self.student_id,
-                    status=STATUS_OFFLINE,
-                    precheck_passed=False,
-                    remote_addr="",
-                )
-            self.server.notify_ui()
-        try:
-            self.conn.close()
-        except OSError:
-            pass
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.running = False
+            if self.student_id:
+                self.server.unregister_client(self.student_id, self)
+                if self.node_id:
+                    try:
+                        self.server.node_registry.register_logout(self.student_id, self.node_id)
+                    except KeyError:
+                        pass
+                live = self.server.profiles.get_live_state(self.student_id)
+                if live.status not in {
+                    STATUS_LOCKED_OUT,
+                    STATUS_TAMPERED,
+                    STATUS_TERMINATED_PHONE,
+                    STATUS_EXAM_CLOSED_PHONE,
+                    STATUS_COMPLETED,
+                }:
+                    self.server.profiles.update_live_state(
+                        self.student_id,
+                        status=STATUS_OFFLINE,
+                        precheck_passed=False,
+                        remote_addr="",
+                    )
+                self.server.notify_ui()
+            try:
+                self.conn.close()
+            except OSError:
+                pass
 
 
 class AdminTCPServer:
@@ -946,6 +958,60 @@ class AdminTCPServer:
         with self._state_lock:
             if self._clients.get(student_id) is handler:
                 del self._clients[student_id]
+
+    def terminate_all_students(self, triggering_student_id: str, reason: str) -> None:
+        """Close every authenticated student session after a phone violation."""
+        with self._state_lock:
+            clients = list(self._clients.values())
+
+        exam_id = self.current_exam_id()
+        self.blockchain.add_event(
+            "GLOBAL_PHONE_TERMINATION",
+            {
+                "exam_id": exam_id,
+                "triggering_student_id": triggering_student_id,
+                "reason": reason,
+                "active_students": len(clients),
+            },
+        )
+        for client in clients:
+            student_id = client.student_id
+            if not student_id:
+                continue
+            if student_id == triggering_student_id:
+                continue
+            self.profiles.update_live_state(
+                student_id,
+                status=STATUS_EXAM_CLOSED_PHONE,
+                destroyed=True,
+                precheck_passed=False,
+            )
+            common = {
+                "student_id": student_id,
+                "exam_id": exam_id,
+                "triggering_student_id": triggering_student_id,
+                "reason": reason,
+            }
+            self.blockchain.add_event("EXAM_AUTO_SUBMITTED", common)
+            self.blockchain.add_event("PAPER_DESTROYED", common)
+            try:
+                client.send_envelope(
+                    "DESTROY",
+                    {
+                        "reason": reason,
+                        "triggering_student_id": triggering_student_id,
+                    },
+                    exam_id=exam_id,
+                    sign=True,
+                )
+            except (RuntimeError, OSError):
+                pass
+            client.running = False
+            try:
+                client.conn.close()
+            except OSError:
+                pass
+            client.close()
 
     def set_exam(self, exam: ExamSession) -> None:
         with self._state_lock:

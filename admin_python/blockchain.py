@@ -34,6 +34,7 @@ VALID_EVENT_TYPES = frozenset(
         "EXAM_STARTED",
         "PHONE_DETECTED",
         "EXAM_AUTO_SUBMITTED",
+        "GLOBAL_PHONE_TERMINATION",
         "ALERT_CLEARED",
         "CAMERA_LOST",
         "NO_PERSON",

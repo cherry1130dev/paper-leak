@@ -12,6 +12,7 @@ from crypto_utils import (
     derive_session_key,
     encrypt_paper_bytes,
     generate_nonce_hex,
+    sha256_bytes,
     unwrap_key_from_session,
     verify_message_hmac,
 )
@@ -237,23 +238,28 @@ def test_violation_message_hmac_validation(tmp_path: Path):
         server, port, bc, profiles, _, _ = _start_test_server(tmp_path)
         client = MockStudentClient("127.0.0.1", port, "STU1", "123456")
         client.authenticate()
+        evidence = b"jpeg-evidence-frame"
         payload = {
             "type": "PHONE_DETECTED",
             "student_id": "STU1",
             "node_id": "CTR-01",
             "exam_id": "EXAM-2026",
             "confidence": 0.95,
-            "evidence_sha256": "d" * 64,
+            "evidence_sha256": sha256_bytes(evidence),
+            "evidence_b64": base64.b64encode(evidence).decode("ascii"),
             "ts": now_ms(),
         }
-        client.send("VIOLATION", payload, sign=True)
-        time.sleep(0.2)
-        assert profiles.get_live_state("STU1").status == "TERMINATED - PHONE"
-
         client.send("VIOLATION", payload, sign=False)
         error = client.recv()
         assert error["type"] == "ERROR"
         assert error["payload"]["code"] == "SECURITY_REJECTED"
+
+        client.send("VIOLATION", payload, sign=True)
+        time.sleep(0.2)
+        assert profiles.get_live_state("STU1").status == "TERMINATED - PHONE"
+        evidence_files = list((tmp_path / "evidence").glob("*.jpg"))
+        assert len(evidence_files) == 1
+        assert evidence_files[0].read_bytes() == evidence
         client.close()
         server.stop()
 
@@ -281,7 +287,11 @@ def test_phone_violation_only_terminates_the_triggering_student(tmp_path: Path):
         time.sleep(0.2)
 
         assert profiles.get_live_state("STU1").status == "TERMINATED - PHONE"
-        assert profiles.get_live_state("STU2").status != "TERMINATED - PHONE"
+        assert profiles.get_live_state("STU2").status == "EXAM CLOSED - PHONE"
+        destroy = client2.recv()
+        assert destroy["type"] == "DESTROY"
+        assert destroy["payload"]["triggering_student_id"] == "STU1"
+        assert "GLOBAL_PHONE_TERMINATION" in [block.event_type for block in bc.get_blocks()]
         client1.close()
         client2.close()
         server.stop()

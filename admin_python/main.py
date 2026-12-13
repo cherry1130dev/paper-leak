@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tkinter as tk
 from pathlib import Path
@@ -53,6 +54,7 @@ def main() -> int:
         blockchain=blockchain,
         profiles=profiles,
         auth_store=auth_store,
+        initial_paper_path=os.environ.get("EXAMSEC_DEMO_PAPER"),
     )
     root.mainloop()
     return 0

@@ -28,6 +28,7 @@ import java.awt.event.KeyEvent;
 import java.awt.image.BufferedImage;
 import java.awt.Dimension;
 import java.io.IOException;
+import java.io.ByteArrayOutputStream;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 
@@ -109,7 +110,7 @@ public class PdfViewerFrame extends JFrame {
         this.onSimulatePhoneDetected = onSimulatePhoneDetected;
 
         try {
-            this.document = Loader.loadPDF(decryptedPdfBytes);
+            this.document = repairPdfBytes(decryptedPdfBytes);
         } finally {
             CryptoService.wipe(decryptedPdfBytes);
         }
@@ -133,6 +134,20 @@ public class PdfViewerFrame extends JFrame {
 
         watermarkRefreshTimer = new Timer(1000, e -> refreshWatermarkOnly());
         watermarkRefreshTimer.start();
+    }
+
+    static PDDocument repairPdfBytes(byte[] pdfBytes) throws IOException {
+        PDDocument loaded = Loader.loadPDF(pdfBytes);
+        try {
+            ByteArrayOutputStream repaired = new ByteArrayOutputStream();
+            loaded.save(repaired);
+            loaded.close();
+            loaded = Loader.loadPDF(repaired.toByteArray());
+            return loaded;
+        } catch (IOException exc) {
+            loaded.close();
+            throw exc;
+        }
     }
 
     private void buildUi() {

@@ -31,6 +31,7 @@ from profiles import (
     STATUS_PAPER_RECEIVED,
     STATUS_PRECHECK_PASSED,
     STATUS_TAMPERED,
+    STATUS_EXAM_CLOSED_PHONE,
     STATUS_TERMINATED_PHONE,
     STATUS_COMPLETED,
     STATUS_UNLOCKED,
@@ -183,6 +184,7 @@ class AdminAppGUI:
         blockchain: Blockchain,
         profiles: ProfileStore,
         auth_store: AdminAuthStore,
+        initial_paper_path: str | None = None,
     ) -> None:
         self.root = root
         self.config = config
@@ -216,6 +218,10 @@ class AdminAppGUI:
         self._current_exam_key_b32: str = ""
         self._key_revealed = False
         self._selected_paper_path: Path | None = None
+        if initial_paper_path:
+            candidate = Path(initial_paper_path)
+            if candidate.is_file():
+                self._selected_paper_path = candidate
         self._encrypted_paper_info: dict[str, str] = {}
         self._last_timeout_logged_exam_id: str | None = None
         self._chain_valid_map: dict[int, bool] = {}
@@ -414,7 +420,9 @@ class AdminAppGUI:
 
         row_file = ttk.Frame(sec_paper, style="Card.TFrame")
         row_file.pack(fill="x", pady=4)
-        self.var_paper_file = tk.StringVar(value="No file selected")
+        self.var_paper_file = tk.StringVar(
+            value=str(self._selected_paper_path) if self._selected_paper_path else "No file selected"
+        )
         ttk.Entry(row_file, textvariable=self.var_paper_file, state="readonly").pack(side="left", fill="x", expand=True)
         ttk.Button(row_file, text="Browse PDF / DOC / DOCX...", command=self._browse_paper).pack(
             side="right", padx=(8, 0)
@@ -718,6 +726,8 @@ class AdminAppGUI:
         if status in {STATUS_PRECHECK_PASSED, STATUS_PAPER_RECEIVED}:
             return "active"
         if status in {STATUS_TAMPERED, STATUS_LOCKED_OUT}:
+            return "bad"
+        if status == STATUS_EXAM_CLOSED_PHONE:
             return "bad"
         if status == STATUS_COMPLETED:
             return "ok"

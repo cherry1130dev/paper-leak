@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import time
+import os
 from pathlib import Path
 
 
@@ -12,9 +13,20 @@ ROOT = Path(__file__).resolve().parent
 
 
 def main() -> int:
+    env = os.environ.copy()
+    desktop = Path.home() / "Desktop"
+    repaired_pdfs = sorted(
+        desktop.glob("*repaired.pdf"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    if repaired_pdfs:
+        env["EXAMSEC_DEMO_PAPER"] = str(repaired_pdfs[0])
+
     admin = subprocess.Popen(
         [sys.executable, str(ROOT / "admin_python" / "main.py")],
         cwd=ROOT,
+        env=env,
     )
     time.sleep(1.5)
     camera = subprocess.Popen(
